@@ -375,7 +375,7 @@ async function incrementWalletBalance(profileId, amount) {
 async function insertStarTransaction(profileId, amount) {
   const { error } = await supabase
     .from('star_transactions')
-    .insert({ user_id: profileId, amount, type: 'purchase' });
+    .insert({ user_id: profileId, amount });
 
   if (error) throw error;
 }

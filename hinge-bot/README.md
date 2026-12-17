@@ -54,7 +54,7 @@ Dockerfile внутри `hinge-bot/` запускает `node index.js`.
 при перезапуске или пересоздании контейнера.
 
 При подтверждении бот обновляет баланс в `star_wallets`, затем добавляет
-операцию с `type: purchase` в `star_transactions`. Таблица `demo_users` не
+операцию с `user_id` и `amount` в `star_transactions`. Таблица `demo_users` не
 используется.
 
 Держите один экземпляр бота и храните JSON-файл на постоянном диске: он
