@@ -96,12 +96,6 @@ const menuKeyboard = {
   ],
 };
 
-const replyMenuKeyboard = {
-  keyboard: [[{ text: 'Меню' }]],
-  resize_keyboard: true,
-  is_persistent: true,
-};
-
 const balanceKeyboard = {
   inline_keyboard: [
     [{ text: '💎 Купить', callback_data: 'buy' }, { text: '📜 История', callback_data: 'history' }],
@@ -168,16 +162,15 @@ async function getLinkedUser(telegramId) {
   return { ...profile, balance: wallet?.balance ?? 0 };
 }
 
-async function showMenu(chatId) {
-  await bot.sendMessage(
+async function showMenu(chatId, prompt = '') {
+  const message = await bot.sendMessage(
     chatId,
-    `${title}\n${divider}\n✨ Выберите раздел магазина:`,
-    { parse_mode: 'HTML', reply_markup: menuKeyboard },
+    `${title}\n${divider}${prompt ? `\n${prompt}` : ''}`,
+    { parse_mode: 'HTML', reply_markup: { remove_keyboard: true } },
   );
-  await bot.sendMessage(
-    chatId,
-    'Кнопка «Меню» всегда доступна на клавиатуре ниже.',
-    { reply_markup: replyMenuKeyboard },
+  await bot.editMessageReplyMarkup(
+    menuKeyboard,
+    { chat_id: chatId, message_id: message.message_id },
   );
 }
 
@@ -368,7 +361,7 @@ async function promptCustomAmount(chatId, telegramId) {
     chatId,
     `${title}\n${divider}\n✏️ Отправьте целое количество звёзд.\n` +
       'Цена — 10 ₽ за 100 звёзд, сумма округляется вверх до целого рубля.',
-    { parse_mode: 'HTML', reply_markup: replyMenuKeyboard },
+    { parse_mode: 'HTML', reply_markup: menuButton },
   );
 }
 
@@ -796,23 +789,14 @@ bot.onText(/\/start(?:@\w+)?/, async (msg) => {
     if (profileId) {
       awaitingAccount.delete(telegramId);
       awaitingAmount.delete(telegramId);
-      await bot.sendMessage(
-        msg.chat.id,
-        `${title}\n${divider}\n✨ С возвращением! Ваш аккаунт уже привязан.`,
-        { parse_mode: 'HTML', reply_markup: replyMenuKeyboard },
-      );
       await showMenu(msg.chat.id);
       return;
     }
 
     awaitingAccount.add(telegramId);
-    await bot.sendMessage(
+    await showMenu(
       msg.chat.id,
-      `${title}\n${divider}\n` +
-        '✨ Добро пожаловать в магазин звёзд!\n' +
-        'Чтобы привязать аккаунт Hinge, отправьте ваш ID или @username.\n' +
-        'Для навигации используйте кнопку «Меню» внизу.',
-      { parse_mode: 'HTML', reply_markup: replyMenuKeyboard },
+      'Чтобы привязать аккаунт Hinge, отправьте ваш ID или @username.',
     );
   } catch (error) {
     console.error('Failed to handle /start:', error);
@@ -904,7 +888,7 @@ bot.on('message', async (msg) => {
     const text = msg.text.trim();
     const amount = /^\d+$/.test(text) ? Number(text) : NaN;
     if (!Number.isSafeInteger(amount) || amount <= 0) {
-      await bot.sendMessage(msg.chat.id, 'Введите целое положительное количество звёзд или нажмите «Меню».');
+      await bot.sendMessage(msg.chat.id, 'Введите целое положительное количество звёзд или нажмите «🏠 Меню».');
       return;
     }
 
