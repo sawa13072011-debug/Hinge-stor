@@ -409,7 +409,7 @@ async function createOrder(chatId, telegramId, packageIndex, customStars = null)
     id: randomUUID(),
     profile_id: user.id,
     username: user.username,
-    telegram_id: telegramId,
+    telegram_id: String(telegramId),
     package_stars: selectedPackage.stars,
     amount_rub: selectedPackage.price,
     status: 'pending_payment',
@@ -473,7 +473,7 @@ async function notifyAdmin(orderId) {
 
 async function markPaymentSent(chatId, telegramId, orderId) {
   const existing = store.orders[orderId];
-  if (!existing || existing.telegram_id !== telegramId) {
+  if (!existing || String(existing.telegram_id) !== String(telegramId)) {
     await bot.sendMessage(chatId, 'Заказ не найден или он принадлежит другому пользователю.');
     return;
   }
@@ -938,11 +938,15 @@ bot.on('message', async (msg) => {
 });
 
 bot.on('callback_query', async (query) => {
+  const callbackAnswer = bot.answerCallbackQuery(query.id)
+    .catch((error) => {
+      console.error('Failed to answer callback query:', error);
+    });
   const chatId = query.message?.chat.id;
   const telegramId = String(query.from.id);
 
   try {
-    await bot.answerCallbackQuery(query.id);
+    await callbackAnswer;
 
     if (!chatId) return;
     if (query.data === 'menu') {
