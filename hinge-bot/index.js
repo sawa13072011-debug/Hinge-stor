@@ -1,5 +1,6 @@
 const TelegramBot = require('node-telegram-bot-api');
 const { createClient } = require('@supabase/supabase-js');
+const WebSocket = require('ws');
 
 const requiredEnv = [
   'BOT_TOKEN',
@@ -29,6 +30,7 @@ const packages = [
 const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_SERVICE_ROLE_KEY,
+  { realtime: { transport: WebSocket } },
 );
 const bot = new TelegramBot(process.env.BOT_TOKEN, { polling: true });
 const awaitingAccount = new Set();
