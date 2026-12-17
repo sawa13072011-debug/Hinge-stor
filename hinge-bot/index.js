@@ -121,7 +121,7 @@ function getTelegramIdNumber(telegramId) {
   return numericId;
 }
 
-async function getLinkedUser(telegramId) {
+async function getLinkedProfileId(telegramId) {
   const { data: link, error: linkError } = await supabase
     .from('bot_links')
     .select('profile_id')
@@ -130,7 +130,11 @@ async function getLinkedUser(telegramId) {
 
   if (linkError) throw linkError;
 
-  const profileId = link?.profile_id;
+  return link?.profile_id || null;
+}
+
+async function getLinkedUser(telegramId) {
+  const profileId = await getLinkedProfileId(telegramId);
   if (!profileId) return null;
 
   const { data: profile, error } = await supabase
@@ -776,6 +780,19 @@ async function reviewOrder(query, action, orderId) {
 bot.onText(/\/start(?:@\w+)?/, async (msg) => {
   try {
     const telegramId = getTelegramId(msg);
+    const profileId = await getLinkedProfileId(telegramId);
+    if (profileId) {
+      awaitingAccount.delete(telegramId);
+      awaitingAmount.delete(telegramId);
+      await bot.sendMessage(
+        msg.chat.id,
+        `${title}\n${divider}\n✨ С возвращением! Ваш аккаунт уже привязан.`,
+        { parse_mode: 'HTML', reply_markup: replyMenuKeyboard },
+      );
+      await showMenu(msg.chat.id);
+      return;
+    }
+
     awaitingAccount.add(telegramId);
     await bot.sendMessage(
       msg.chat.id,
