@@ -26,8 +26,10 @@ if (!/^\d+$/.test(adminId)) {
 }
 
 const packages = [
-  { stars: 100, price: 100 },
-  { stars: 500, price: 400 },
+  { stars: 100, price: 10 },
+  { stars: 500, price: 50 },
+  { stars: 1000, price: 100 },
+  { stars: 5000, price: 500 },
 ];
 
 const supabase = createClient(
@@ -70,19 +72,33 @@ function saveStore(nextStore) {
 
 const bot = new TelegramBot(process.env.BOT_TOKEN, { polling: true });
 const awaitingAccount = new Set();
+const awaitingAmount = new Set();
 const reviewingOrders = new Set();
+const redeemingPromos = new Set();
+const divider = '<code>━━━━━━━━━━━━━━━━</code>';
 
 const menuKeyboard = {
   inline_keyboard: [
-    [
-      { text: '⭐ Баланс', callback_data: 'balance' },
-      { text: '💎 Купить звёзды', callback_data: 'buy' },
-    ],
+    [{ text: '⭐ Баланс', callback_data: 'balance' }, { text: '💎 Купить звёзды', callback_data: 'buy' }],
+    [{ text: '📜 История', callback_data: 'history' }, { text: '👤 Профиль', callback_data: 'profile' }],
+  ],
+};
+
+const replyMenuKeyboard = {
+  keyboard: [[{ text: 'Меню' }]],
+  resize_keyboard: true,
+  is_persistent: true,
+};
+
+const balanceKeyboard = {
+  inline_keyboard: [
+    [{ text: '💎 Купить', callback_data: 'buy' }, { text: '📜 История', callback_data: 'history' }],
+    [{ text: '🏠 Меню', callback_data: 'menu' }],
   ],
 };
 
 const menuButton = {
-  inline_keyboard: [[{ text: 'Меню', callback_data: 'menu' }]],
+  inline_keyboard: [[{ text: '🏠 Меню', callback_data: 'menu' }]],
 };
 
 function escapeHtml(value) {
@@ -139,8 +155,13 @@ async function getLinkedUser(telegramId) {
 async function showMenu(chatId) {
   await bot.sendMessage(
     chatId,
-    `${title}\n\nВыберите действие:`,
+    `${title}\n${divider}\n✨ Выберите раздел магазина:`,
     { parse_mode: 'HTML', reply_markup: menuKeyboard },
+  );
+  await bot.sendMessage(
+    chatId,
+    'Кнопка «Меню» всегда доступна на клавиатуре ниже.',
+    { reply_markup: replyMenuKeyboard },
   );
 }
 
@@ -231,7 +252,60 @@ async function showBalance(chatId, telegramId) {
 
   await bot.sendMessage(
     chatId,
-    `${title}\n\n⭐ На вашем балансе: <b>${escapeHtml(user.balance)}</b> звёзд`,
+    `${title}\n${divider}\n` +
+      `⭐ Баланс: <b>${escapeHtml(user.balance)}</b> звёзд\n` +
+      `${divider}\nПусть ваш следующий матч будет ближе ✨`,
+    { parse_mode: 'HTML', reply_markup: balanceKeyboard },
+  );
+}
+
+async function showHistory(chatId, telegramId) {
+  const user = await getLinkedUser(telegramId);
+  if (!user) {
+    awaitingAccount.add(telegramId);
+    await bot.sendMessage(chatId, 'Сначала привяжите аккаунт Hinge через /start.');
+    return;
+  }
+
+  const { data: transactions, error } = await supabase
+    .from('star_transactions')
+    .select('amount, reason, created_at')
+    .eq('user_id', user.id)
+    .order('created_at', { ascending: false })
+    .limit(10);
+
+  if (error) throw error;
+
+  const entries = (transactions || []).map((transaction) => {
+    const amount = Number(transaction.amount);
+    const sign = amount > 0 ? '+' : '';
+    const date = new Date(transaction.created_at).toLocaleString('ru-RU');
+    return `• <b>${sign}${escapeHtml(amount)} ⭐</b> — ${escapeHtml(transaction.reason || 'Операция')}\n  <i>${escapeHtml(date)}</i>`;
+  });
+  const history = entries.length ? entries.join('\n') : 'Пока операций нет. Ваши звёзды только начинают путь ✨';
+
+  await bot.sendMessage(
+    chatId,
+    `${title}\n${divider}\n📜 <b>Последние операции</b>\n\n${history}\n${divider}`,
+    { parse_mode: 'HTML', reply_markup: menuButton },
+  );
+}
+
+async function showProfile(chatId, telegramId) {
+  const user = await getLinkedUser(telegramId);
+  if (!user) {
+    awaitingAccount.add(telegramId);
+    await bot.sendMessage(chatId, 'Сначала привяжите аккаунт Hinge через /start.');
+    return;
+  }
+
+  await bot.sendMessage(
+    chatId,
+    `${title}\n${divider}\n👤 <b>Профиль</b>\n\n` +
+      `Имя: ${escapeHtml(user.display_name || 'Не указано')}\n` +
+      `Username: ${user.username ? `@${escapeHtml(user.username)}` : 'Не указан'}\n` +
+      `ID: <code>${escapeHtml(user.id)}</code>\n` +
+      `⭐ Баланс: <b>${escapeHtml(user.balance)}</b>\n${divider}`,
     { parse_mode: 'HTML', reply_markup: menuButton },
   );
 }
@@ -250,17 +324,42 @@ async function showPackages(chatId, telegramId) {
       callback_data: `pkg:${index}`,
     },
   ]);
-  rows.push([{ text: 'Меню', callback_data: 'menu' }]);
+  rows.push([{ text: '✏️ Свое количество', callback_data: 'custom_buy' }]);
+  rows.push([{ text: '🏠 Меню', callback_data: 'menu' }]);
 
   await bot.sendMessage(
     chatId,
-    `${title}\n\n💎 Выберите пакет звёзд:`,
+    `${title}\n${divider}\n💎 <b>Выберите пакет звёзд</b>\n` +
+      'Цена: 10 ₽ за каждые 100 звёзд.',
     { parse_mode: 'HTML', reply_markup: { inline_keyboard: rows } },
   );
 }
 
-async function createOrder(chatId, telegramId, packageIndex) {
-  const selectedPackage = packages[packageIndex];
+function getPrice(stars) {
+  return Math.ceil(stars / 10);
+}
+
+async function promptCustomAmount(chatId, telegramId) {
+  const user = await getLinkedUser(telegramId);
+  if (!user) {
+    awaitingAccount.add(telegramId);
+    await bot.sendMessage(chatId, 'Сначала привяжите аккаунт Hinge через /start.');
+    return;
+  }
+
+  awaitingAmount.add(telegramId);
+  await bot.sendMessage(
+    chatId,
+    `${title}\n${divider}\n✏️ Отправьте целое количество звёзд.\n` +
+      'Цена — 10 ₽ за 100 звёзд, сумма округляется вверх до целого рубля.',
+    { parse_mode: 'HTML', reply_markup: replyMenuKeyboard },
+  );
+}
+
+async function createOrder(chatId, telegramId, packageIndex, customStars = null) {
+  const selectedPackage = customStars === null
+    ? packages[packageIndex]
+    : { stars: customStars, price: getPrice(customStars) };
   if (!selectedPackage) throw new Error('Unknown stars package');
 
   const user = await getLinkedUser(telegramId);
@@ -286,9 +385,10 @@ async function createOrder(chatId, telegramId, packageIndex) {
 
   await bot.sendMessage(
     chatId,
-    `${title}\n\n` +
-      `💎 Пакет: <b>${selectedPackage.stars} звёзд</b>\n` +
-      `💰 К оплате: <b>${selectedPackage.price} ₽</b>\n\n` +
+    `${title}\n${divider}\n` +
+      `💎 Пакет: <b>${selectedPackage.stars.toLocaleString('ru-RU')} звёзд</b>\n` +
+      `💰 К оплате: <b>${selectedPackage.price.toLocaleString('ru-RU')} ₽</b>\n` +
+      `${divider}\n` +
       `Переведите сумму на карту:\n` +
       `🏦 ${escapeHtml(process.env.CARD_BANK)}\n` +
       `💳 <code>${escapeHtml(process.env.CARD_NUMBER)}</code>\n\n` +
@@ -298,7 +398,7 @@ async function createOrder(chatId, telegramId, packageIndex) {
       reply_markup: {
         inline_keyboard: [
           [{ text: 'Я перевёл', callback_data: `paid:${order.id}` }],
-          [{ text: 'Меню', callback_data: 'menu' }],
+          [{ text: '🏠 Меню', callback_data: 'menu' }],
         ],
       },
     },
@@ -398,12 +498,157 @@ async function incrementWalletBalance(profileId, amount) {
   throw new Error(`Star wallet changed repeatedly for profile ${profileId}`);
 }
 
-async function insertStarTransaction(profileId, amount) {
+async function insertStarTransaction(profileId, amount, reason = 'purchase') {
   const { error } = await supabase
     .from('star_transactions')
-    .insert({ user_id: profileId, amount, reason: 'purchase' });
+    .insert({ user_id: profileId, amount, reason });
 
   if (error) throw error;
+}
+
+async function getPromoRedemption(code, profileId) {
+  const { data, error } = await supabase
+    .from('promo_redemptions')
+    .select('status, stars_awarded')
+    .eq('code', code)
+    .eq('profile_id', profileId)
+    .maybeSingle();
+
+  if (error) throw error;
+  return data;
+}
+
+async function setPromoRedemptionStatus(code, profileId, status) {
+  const { error } = await supabase
+    .from('promo_redemptions')
+    .update({ status })
+    .eq('code', code)
+    .eq('profile_id', profileId);
+
+  if (error) throw error;
+}
+
+async function redeemPromo(chatId, telegramId, submittedCode) {
+  const user = await getLinkedUser(telegramId);
+  if (!user) {
+    awaitingAccount.add(telegramId);
+    await bot.sendMessage(chatId, 'Сначала привяжите аккаунт Hinge через /start.');
+    return;
+  }
+
+  const code = submittedCode.trim().toUpperCase();
+  if (!/^[A-Z0-9_-]{1,64}$/.test(code)) {
+    await bot.sendMessage(chatId, 'Проверьте код. Допустимы латинские буквы, цифры, дефис и подчёркивание.');
+    return;
+  }
+  if (redeemingPromos.has(`${code}:${user.id}`)) {
+    await bot.sendMessage(chatId, '⏳ Промокод уже обрабатывается.');
+    return;
+  }
+
+  redeemingPromos.add(`${code}:${user.id}`);
+  try {
+    const { data: promo, error: promoError } = await supabase
+      .from('promo_codes')
+      .select('code, stars, is_active, expires_at')
+      .eq('code', code)
+      .maybeSingle();
+
+    if (promoError) throw promoError;
+    if (!promo || !promo.is_active) {
+      await bot.sendMessage(chatId, 'Промокод не найден или уже не активен.');
+      return;
+    }
+
+    if (promo.expires_at && Date.parse(promo.expires_at) <= Date.now()) {
+      await bot.sendMessage(chatId, 'Срок действия этого промокода истёк.');
+      return;
+    }
+
+    const stars = Number(promo.stars);
+    if (!Number.isSafeInteger(stars) || stars <= 0) {
+      throw new Error(`Invalid stars value for promo code ${code}`);
+    }
+
+    let redemption = await getPromoRedemption(code, user.id);
+    if (redemption?.status === 'redeemed') {
+      await bot.sendMessage(chatId, 'Вы уже активировали этот промокод.');
+      return;
+    }
+    if (redemption?.status === 'manual_review' || redemption?.status === 'processing') {
+      await bot.sendMessage(
+        chatId,
+        '⚠️ Активация требует проверки администратором. Повторно вводить код не нужно.',
+      );
+      return;
+    }
+
+    if (!redemption) {
+      const { error: insertError } = await supabase
+        .from('promo_redemptions')
+        .insert({
+          code,
+          profile_id: user.id,
+          stars_awarded: stars,
+          status: 'processing',
+        });
+
+      if (insertError?.code === '23505') {
+        redemption = await getPromoRedemption(code, user.id);
+        if (redemption?.status !== 'balance_updated') {
+          await bot.sendMessage(chatId, 'Этот промокод уже был использован или сейчас обрабатывается.');
+          return;
+        }
+      } else if (insertError) {
+        throw insertError;
+      } else {
+        redemption = { status: 'processing', stars_awarded: stars };
+      }
+    }
+
+    if (redemption.status === 'processing') {
+      try {
+        await incrementWalletBalance(user.id, redemption.stars_awarded);
+        await setPromoRedemptionStatus(code, user.id, 'balance_updated');
+      } catch (error) {
+        await setPromoRedemptionStatus(code, user.id, 'manual_review');
+        console.error(`Promo redemption requires manual review for ${code}:`, error);
+        await bot.sendMessage(
+          adminId,
+          `⚠️ Промокод ${escapeHtml(code)} для профиля <code>${escapeHtml(user.id)}</code> требует ручной проверки.`,
+          { parse_mode: 'HTML' },
+        );
+        await bot.sendMessage(chatId, 'Не удалось надёжно активировать промокод. Администратор проверит операцию.');
+        return;
+      }
+      redemption = { status: 'balance_updated', stars_awarded: redemption.stars_awarded };
+    }
+
+    const reason = `promo:${code}`;
+    if (redemption.status === 'balance_updated') {
+      const { data: existingTransaction, error: transactionLookupError } = await supabase
+        .from('star_transactions')
+        .select('id')
+        .eq('user_id', user.id)
+        .eq('reason', reason)
+        .maybeSingle();
+
+      if (transactionLookupError) throw transactionLookupError;
+      if (!existingTransaction) {
+        await insertStarTransaction(user.id, redemption.stars_awarded, reason);
+      }
+      await setPromoRedemptionStatus(code, user.id, 'redeemed');
+    }
+
+    await bot.sendMessage(
+      chatId,
+      `${title}\n${divider}\n🎁 <b>Промокод активирован!</b>\n` +
+        `На баланс начислено <b>${escapeHtml(redemption.stars_awarded)} ⭐</b>`,
+      { parse_mode: 'HTML', reply_markup: menuButton },
+    );
+  } finally {
+    redeemingPromos.delete(`${code}:${user.id}`);
+  }
 }
 
 async function reviewOrder(query, action, orderId) {
@@ -510,7 +755,7 @@ async function reviewOrder(query, action, orderId) {
 
       await bot.sendMessage(
         currentOrder.telegram_id,
-        `✅ Оплата подтверждена! На ваш баланс начислено ${currentOrder.package_stars} звёзд.`,
+        `✅ Звёзды зачислены!\nНа баланс добавлено ${currentOrder.package_stars} ⭐`,
         { reply_markup: menuButton },
       );
       await bot.sendMessage(
@@ -534,10 +779,11 @@ bot.onText(/\/start(?:@\w+)?/, async (msg) => {
     awaitingAccount.add(telegramId);
     await bot.sendMessage(
       msg.chat.id,
-      `${title}\n\n` +
+      `${title}\n${divider}\n` +
         '✨ Добро пожаловать в магазин звёзд!\n' +
-        'Чтобы привязать аккаунт Hinge, отправьте ваш ID или @username.',
-      { parse_mode: 'HTML' },
+        'Чтобы привязать аккаунт Hinge, отправьте ваш ID или @username.\n' +
+        'Для навигации используйте кнопку «Меню» внизу.',
+      { parse_mode: 'HTML', reply_markup: replyMenuKeyboard },
     );
   } catch (error) {
     console.error('Failed to handle /start:', error);
@@ -553,10 +799,63 @@ bot.onText(/\/menu(?:@\w+)?/, async (msg) => {
   }
 });
 
+bot.onText(/\/history(?:@\w+)?/, async (msg) => {
+  try {
+    await showHistory(msg.chat.id, getTelegramId(msg));
+  } catch (error) {
+    console.error('Failed to show transaction history:', error);
+    await bot.sendMessage(msg.chat.id, 'Не удалось загрузить историю. Попробуйте позже.');
+  }
+});
+
+bot.onText(/\/promo(?:@\w+)?(?:\s+(.+))?/, async (msg, match) => {
+  const code = match?.[1]?.trim();
+  if (!code) {
+    await bot.sendMessage(msg.chat.id, 'Использование: <code>/promo КОД</code>', { parse_mode: 'HTML' });
+    return;
+  }
+
+  try {
+    await redeemPromo(msg.chat.id, getTelegramId(msg), code);
+  } catch (error) {
+    console.error('Failed to redeem promo code:', error);
+    await bot.sendMessage(msg.chat.id, 'Не удалось активировать промокод. Если баланс уже изменился, обратитесь к администратору.');
+  }
+});
+
 bot.on('message', async (msg) => {
   if (!msg.text || msg.text.startsWith('/')) return;
 
   const telegramId = getTelegramId(msg);
+  if (msg.text.trim() === 'Меню') {
+    awaitingAmount.delete(telegramId);
+    awaitingAccount.delete(telegramId);
+    try {
+      await showMenu(msg.chat.id);
+    } catch (error) {
+      console.error('Failed to show menu:', error);
+    }
+    return;
+  }
+
+  if (awaitingAmount.has(telegramId)) {
+    const text = msg.text.trim();
+    const amount = /^\d+$/.test(text) ? Number(text) : NaN;
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+      await bot.sendMessage(msg.chat.id, 'Введите целое положительное количество звёзд или нажмите «Меню».');
+      return;
+    }
+
+    awaitingAmount.delete(telegramId);
+    try {
+      await createOrder(msg.chat.id, telegramId, null, amount);
+    } catch (error) {
+      console.error('Failed to create custom stars order:', error);
+      await bot.sendMessage(msg.chat.id, 'Не удалось создать заказ. Откройте покупку и попробуйте ещё раз.');
+    }
+    return;
+  }
+
   if (!awaitingAccount.has(telegramId)) return;
 
   try {
@@ -581,6 +880,12 @@ bot.on('callback_query', async (query) => {
       await showBalance(chatId, telegramId);
     } else if (query.data === 'buy') {
       await showPackages(chatId, telegramId);
+    } else if (query.data === 'history') {
+      await showHistory(chatId, telegramId);
+    } else if (query.data === 'profile') {
+      await showProfile(chatId, telegramId);
+    } else if (query.data === 'custom_buy') {
+      await promptCustomAmount(chatId, telegramId);
     } else if (query.data?.startsWith('pkg:')) {
       await createOrder(chatId, telegramId, Number(query.data.slice(4)));
     } else if (query.data?.startsWith('paid:')) {
