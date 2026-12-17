@@ -187,12 +187,13 @@ async function editReplyMarkupIfChanged(message, replyMarkup) {
 }
 
 async function showMenu(chatId, prompt = '') {
-  const message = await bot.sendMessage(
-    chatId,
-    `${title}\n${divider}${prompt ? `\n${prompt}` : ''}`,
-    { parse_mode: 'HTML', reply_markup: { remove_keyboard: true } },
-  );
-  await editReplyMarkupIfChanged(message, menuKeyboard);
+  const text = `${title}\n${divider}\n✨ Выберите раздел магазина:${prompt ? `\n${prompt}` : ''}`;
+  if (!text.trim()) return;
+
+  await bot.sendMessage(chatId, text, {
+    parse_mode: 'HTML',
+    reply_markup: menuKeyboard,
+  });
 }
 
 async function findHingeUser(account) {
