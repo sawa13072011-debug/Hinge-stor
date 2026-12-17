@@ -1,0 +1,17 @@
+{
+  "name": "hinge-stars-telegram-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Telegram bot for purchasing Hinge stars",
+  "main": "hinge-bot/index.js",
+  "scripts": {
+    "start": "node hinge-bot/index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.49.1",
+    "node-telegram-bot-api": "^0.66.0"
+  }
+}
