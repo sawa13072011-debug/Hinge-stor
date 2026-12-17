@@ -7,6 +7,42 @@ create table if not exists public.bot_links (
 revoke all on table public.bot_links from public, anon, authenticated;
 grant all on table public.bot_links to service_role;
 
+create table if not exists public.bot_orders (
+  id uuid primary key default gen_random_uuid(),
+  profile_id uuid not null references public.profiles(id) on delete cascade,
+  telegram_id bigint not null,
+  username text,
+  package_stars integer not null check (package_stars > 0),
+  amount_rub integer not null check (amount_rub > 0),
+  status text not null check (
+    status in (
+      'pending_payment',
+      'awaiting_review',
+      'processing',
+      'balance_updated',
+      'approved',
+      'rejected',
+      'manual_review'
+    )
+  ),
+  created_at timestamptz not null default now(),
+  reviewed_by text,
+  reviewed_at timestamptz
+);
+
+create unique index if not exists bot_orders_one_active_per_telegram
+  on public.bot_orders (telegram_id)
+  where status in (
+    'pending_payment',
+    'awaiting_review',
+    'processing',
+    'balance_updated',
+    'manual_review'
+  );
+
+revoke all on table public.bot_orders from public, anon, authenticated;
+grant all on table public.bot_orders to service_role;
+
 create table if not exists public.promo_codes (
   code text primary key check (code = upper(code)),
   stars integer not null check (stars > 0),

@@ -3,7 +3,6 @@ const { createClient } = require('@supabase/supabase-js');
 const WebSocket = require('ws');
 const fs = require('node:fs');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
 
 const requiredEnv = [
   'BOT_TOKEN',
@@ -57,20 +56,9 @@ function loadStore() {
   }
 }
 
-let store = loadStore();
+const legacyStore = loadStore();
 
-function saveStore(nextStore) {
-  const temporaryFile = `${dataFile}.tmp`;
-  fs.mkdirSync(path.dirname(dataFile), { recursive: true });
-  fs.writeFileSync(temporaryFile, JSON.stringify(nextStore, null, 2), {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
-  fs.renameSync(temporaryFile, dataFile);
-  store = nextStore;
-}
-
-const bot = new TelegramBot(process.env.BOT_TOKEN, { polling: true });
+const bot = new TelegramBot(process.env.BOT_TOKEN, { polling: false });
 const botCommands = [
   { command: 'start', description: 'Открыть магазин' },
   { command: 'buy', description: 'Купить звёзды' },
@@ -79,7 +67,7 @@ const botCommands = [
   { command: 'promo', description: 'Активировать промокод' },
   { command: 'help', description: 'Помощь по магазину' },
 ];
-bot.setMyCommands(botCommands)
+const telegramConfiguration = bot.setMyCommands(botCommands)
   .then(() => bot.setChatMenuButton({ menu_button: { type: 'commands' } }))
   .catch((error) => console.error('Failed to configure Telegram command menu:', error));
 
@@ -87,6 +75,14 @@ const awaitingAccount = new Set();
 const awaitingAmount = new Set();
 const reviewingOrders = new Set();
 const redeemingPromos = new Set();
+const processedCallbackIds = new Set();
+const activeOrderStatuses = [
+  'pending_payment',
+  'awaiting_review',
+  'processing',
+  'balance_updated',
+  'manual_review',
+];
 const divider = '<code>━━━━━━━━━━━━━━━━</code>';
 
 const menuKeyboard = {
@@ -160,6 +156,84 @@ async function getLinkedUser(telegramId) {
 
   if (walletError) throw walletError;
   return { ...profile, balance: wallet?.balance ?? 0 };
+}
+
+async function getOrderById(orderId) {
+  const { data, error } = await supabase
+    .from('bot_orders')
+    .select('*')
+    .eq('id', orderId)
+    .maybeSingle();
+
+  if (error) throw error;
+  return data;
+}
+
+async function getActiveOrder(telegramId) {
+  const { data, error } = await supabase
+    .from('bot_orders')
+    .select('*')
+    .eq('telegram_id', getTelegramIdNumber(telegramId))
+    .in('status', activeOrderStatuses)
+    .maybeSingle();
+
+  if (error) throw error;
+  return data;
+}
+
+async function updateOrder(orderId, changes, expectedStatus = null) {
+  let update = supabase
+    .from('bot_orders')
+    .update(changes)
+    .eq('id', orderId);
+
+  if (expectedStatus) update = update.eq('status', expectedStatus);
+
+  const { data, error } = await update.select('*').maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
+async function migrateLegacyOrders() {
+  const { error: tableError } = await supabase
+    .from('bot_orders')
+    .select('id')
+    .limit(1);
+
+  if (tableError) throw tableError;
+
+  const legacyOrders = Object.values(legacyStore.orders);
+  for (const order of legacyOrders) {
+    const { data: existingOrder, error: lookupError } = await supabase
+      .from('bot_orders')
+      .select('id')
+      .eq('id', order.id)
+      .maybeSingle();
+
+    if (lookupError) throw lookupError;
+    if (existingOrder) continue;
+
+    const { error: insertError } = await supabase
+      .from('bot_orders')
+      .insert({
+        id: order.id,
+        profile_id: order.profile_id,
+        telegram_id: getTelegramIdNumber(order.telegram_id),
+        username: order.username || null,
+        package_stars: order.package_stars,
+        amount_rub: order.amount_rub,
+        status: order.status,
+        created_at: order.created_at,
+        reviewed_by: order.reviewed_by || null,
+        reviewed_at: order.reviewed_at || null,
+      });
+
+    if (insertError?.code === '23505') {
+      console.warn(`Legacy order ${order.id} skipped because an active order already exists.`);
+      continue;
+    }
+    if (insertError) throw insertError;
+  }
 }
 
 function isIgnorableMessageEditError(error) {
@@ -405,26 +479,57 @@ async function createOrder(chatId, telegramId, packageIndex, customStars = null)
     return;
   }
 
-  const order = {
-    id: randomUUID(),
+  const existingOrder = await getActiveOrder(telegramId);
+  if (existingOrder) {
+    await showOrder(chatId, existingOrder);
+    return existingOrder.id;
+  }
+
+  const newOrder = {
     profile_id: user.id,
     username: user.username,
-    telegram_id: String(telegramId),
+    telegram_id: getTelegramIdNumber(telegramId),
     package_stars: selectedPackage.stars,
     amount_rub: selectedPackage.price,
     status: 'pending_payment',
     created_at: new Date().toISOString(),
   };
-  saveStore({
-    ...store,
-    orders: { ...store.orders, [order.id]: order },
-  });
+
+  const { data: order, error } = await supabase
+    .from('bot_orders')
+    .insert(newOrder)
+    .select('*')
+    .single();
+
+  if (error?.code === '23505') {
+    const activeOrder = await getActiveOrder(telegramId);
+    if (!activeOrder) throw error;
+    await showOrder(chatId, activeOrder);
+    return activeOrder.id;
+  }
+  if (error) throw error;
+
+  await showOrder(chatId, order);
+  return order.id;
+}
+
+async function showOrder(chatId, order) {
+  if (order.status !== 'pending_payment') {
+    const description =
+      `Заказ ${order.id} — ${Number(order.package_stars).toLocaleString('ru-RU')} ⭐ за ` +
+      `${Number(order.amount_rub).toLocaleString('ru-RU')} ₽`;
+    const message = order.status === 'awaiting_review'
+      ? `⏳ ${description} уже передан администратору на проверку. Новая заявка не создана.`
+      : `⏳ ${description} уже обрабатывается. Новая заявка не создана.`;
+    await bot.sendMessage(chatId, message, { reply_markup: menuButton });
+    return;
+  }
 
   await bot.sendMessage(
     chatId,
     `${title}\n${divider}\n` +
-      `💎 Пакет: <b>${selectedPackage.stars.toLocaleString('ru-RU')} звёзд</b>\n` +
-      `💰 К оплате: <b>${selectedPackage.price.toLocaleString('ru-RU')} ₽</b>\n` +
+      `💎 Пакет: <b>${Number(order.package_stars).toLocaleString('ru-RU')} звёзд</b>\n` +
+      `💰 К оплате: <b>${Number(order.amount_rub).toLocaleString('ru-RU')} ₽</b>\n` +
       `${divider}\n` +
       `Переведите сумму на карту:\n` +
       `🏦 ${escapeHtml(process.env.CARD_BANK)}\n` +
@@ -442,10 +547,7 @@ async function createOrder(chatId, telegramId, packageIndex, customStars = null)
   );
 }
 
-async function notifyAdmin(orderId) {
-  const order = store.orders[orderId];
-  if (!order) throw new Error(`Order ${orderId} was not found`);
-
+async function notifyAdmin(order) {
   const username = order.username
     ? `@${escapeHtml(order.username)}`
     : 'не указан';
@@ -472,26 +574,43 @@ async function notifyAdmin(orderId) {
 }
 
 async function markPaymentSent(chatId, telegramId, orderId) {
-  const existing = store.orders[orderId];
+  const existing = await getOrderById(orderId);
   if (!existing || String(existing.telegram_id) !== String(telegramId)) {
     await bot.sendMessage(chatId, 'Заказ не найден или он принадлежит другому пользователю.');
     return;
   }
 
-  if (existing.status === 'pending_payment') {
-    saveStore({
-      ...store,
-      orders: {
-        ...store.orders,
-        [orderId]: { ...existing, status: 'awaiting_review' },
-      },
-    });
-  } else if (existing.status !== 'awaiting_review') {
+  if (existing.status !== 'pending_payment') {
+    if (existing.status === 'awaiting_review') {
+      await bot.sendMessage(chatId, '⏳ Оплата уже отправлена администратору на проверку.');
+      return;
+    }
     await bot.sendMessage(chatId, 'Этот заказ уже обработан.');
     return;
   }
 
-  await notifyAdmin(orderId);
+  const awaitingReview = await updateOrder(
+    orderId,
+    { status: 'awaiting_review' },
+    'pending_payment',
+  );
+  if (!awaitingReview) {
+    const latestOrder = await getOrderById(orderId);
+    if (latestOrder?.status === 'awaiting_review') {
+      await bot.sendMessage(chatId, '⏳ Оплата уже отправлена администратору на проверку.');
+      return;
+    }
+    await bot.sendMessage(chatId, 'Этот заказ уже обработан.');
+    return;
+  }
+
+  try {
+    await notifyAdmin(awaitingReview);
+  } catch (error) {
+    await updateOrder(orderId, { status: 'pending_payment' }, 'awaiting_review');
+    throw error;
+  }
+
   await bot.sendMessage(
     chatId,
     '✅ Спасибо! Я передал информацию администратору. После проверки оплаты звёзды появятся на балансе.',
@@ -694,7 +813,7 @@ async function reviewOrder(query, action, orderId) {
     return;
   }
 
-  const order = store.orders[orderId];
+  const order = await getOrderById(orderId);
   if (!order) {
     await bot.sendMessage(query.message.chat.id, 'Заказ не найден.');
     return;
@@ -712,47 +831,44 @@ async function reviewOrder(query, action, orderId) {
         return;
       }
 
-      saveStore({
-        ...store,
-        orders: {
-          ...store.orders,
-          [orderId]: {
-            ...order,
-            status: 'rejected',
-            reviewed_by: String(query.from.id),
-            reviewed_at: new Date().toISOString(),
-          },
+      const rejectedOrder = await updateOrder(
+        orderId,
+        {
+          status: 'rejected',
+          reviewed_by: String(query.from.id),
+          reviewed_at: new Date().toISOString(),
         },
-      });
+        'awaiting_review',
+      );
+      if (!rejectedOrder) {
+        await bot.sendMessage(query.message.chat.id, 'Этот заказ уже обработан или требует проверки.');
+        return;
+      }
 
       await bot.sendMessage(
-        order.telegram_id,
+        rejectedOrder.telegram_id,
         '❌ Оплату не удалось подтвердить. Звёзды не начислены. Если это ошибка, свяжитесь с поддержкой.',
         { reply_markup: menuButton },
       );
       await bot.sendMessage(query.message.chat.id, '❌ Заказ отклонён. Звёзды не начислены.');
     } else {
-      let currentOrder = store.orders[orderId];
+      let currentOrder = order;
 
       if (currentOrder.status === 'awaiting_review') {
-        saveStore({
-          ...store,
-          orders: {
-            ...store.orders,
-            [orderId]: { ...currentOrder, status: 'processing' },
-          },
-        });
+        currentOrder = await updateOrder(
+          orderId,
+          { status: 'processing' },
+          'awaiting_review',
+        );
+        if (!currentOrder) {
+          await bot.sendMessage(query.message.chat.id, 'Заказ уже обрабатывается или обработан.');
+          return;
+        }
 
         try {
           await incrementWalletBalance(currentOrder.profile_id, currentOrder.package_stars);
         } catch (error) {
-          saveStore({
-            ...store,
-            orders: {
-              ...store.orders,
-              [orderId]: { ...store.orders[orderId], status: 'manual_review' },
-            },
-          });
+          await updateOrder(orderId, { status: 'manual_review' }, 'processing');
           console.error(`Wallet update requires manual review for order ${orderId}:`, error);
           await bot.sendMessage(
             query.message.chat.id,
@@ -761,11 +877,14 @@ async function reviewOrder(query, action, orderId) {
           return;
         }
 
-        currentOrder = { ...store.orders[orderId], status: 'balance_updated' };
-        saveStore({
-          ...store,
-          orders: { ...store.orders, [orderId]: currentOrder },
-        });
+        currentOrder = await updateOrder(
+          orderId,
+          { status: 'balance_updated' },
+          'processing',
+        );
+        if (!currentOrder) {
+          throw new Error(`Could not persist balance-updated status for order ${orderId}`);
+        }
       } else if (currentOrder.status !== 'balance_updated') {
         await bot.sendMessage(
           query.message.chat.id,
@@ -777,27 +896,24 @@ async function reviewOrder(query, action, orderId) {
       }
 
       await insertStarTransaction(currentOrder.profile_id, currentOrder.package_stars);
-      saveStore({
-        ...store,
-        orders: {
-          ...store.orders,
-          [orderId]: {
-            ...currentOrder,
-            status: 'approved',
-            reviewed_by: String(query.from.id),
-            reviewed_at: new Date().toISOString(),
-          },
-        },
-      });
+      const approvedOrder = await updateOrder(orderId, {
+        status: 'approved',
+        reviewed_by: String(query.from.id),
+        reviewed_at: new Date().toISOString(),
+      }, 'balance_updated');
+      if (!approvedOrder) {
+        await bot.sendMessage(query.message.chat.id, 'Заказ уже обработан.');
+        return;
+      }
 
       await bot.sendMessage(
-        currentOrder.telegram_id,
-        `✅ Звёзды зачислены!\nНа баланс добавлено ${currentOrder.package_stars} ⭐`,
+        approvedOrder.telegram_id,
+        `✅ Звёзды зачислены!\nНа баланс добавлено ${approvedOrder.package_stars} ⭐`,
         { reply_markup: menuButton },
       );
       await bot.sendMessage(
         query.message.chat.id,
-        `✅ Заказ подтверждён: начислено ${currentOrder.package_stars} звёзд.`,
+        `✅ Заказ подтверждён: начислено ${approvedOrder.package_stars} звёзд.`,
       );
     }
 
@@ -938,6 +1054,13 @@ bot.on('message', async (msg) => {
 });
 
 bot.on('callback_query', async (query) => {
+  const callbackId = String(query.id);
+  if (processedCallbackIds.has(callbackId)) return;
+  processedCallbackIds.add(callbackId);
+  if (processedCallbackIds.size > 10000) {
+    processedCallbackIds.delete(processedCallbackIds.values().next().value);
+  }
+
   const callbackAnswer = bot.answerCallbackQuery(query.id)
     .catch((error) => {
       console.error('Failed to answer callback query:', error);
@@ -985,3 +1108,10 @@ bot.on('polling_error', (error) => {
 
 process.once('SIGINT', () => bot.stopPolling());
 process.once('SIGTERM', () => bot.stopPolling());
+
+Promise.all([telegramConfiguration, migrateLegacyOrders()])
+  .then(() => bot.startPolling())
+  .catch((error) => {
+    console.error('Failed to initialize bot order storage:', error);
+    process.exitCode = 1;
+  });
