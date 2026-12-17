@@ -45,6 +45,11 @@ npm start
 
 Dockerfile внутри `hinge-bot/` запускает `node index.js`.
 
+## Команды Telegram
+
+При запуске бот регистрирует системное меню команд Telegram: `/buy`,
+`/balance`, `/history`, `/promo КОД` и `/help` (также `/start`).
+
 ## Хранение данных
 
 Выполните SQL из `schema.sql`, чтобы создать отдельные таблицы `bot_links`,

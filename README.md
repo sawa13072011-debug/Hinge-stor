@@ -27,6 +27,11 @@ npm start
 `hinge-bot/` как корень проекта: там есть собственные `package.json`,
 `index.js` и `Dockerfile`.
 
+## Команды Telegram
+
+При запуске бот регистрирует системное меню команд Telegram: `/buy`,
+`/balance`, `/history`, `/promo КОД` и `/help` (также `/start`).
+
 ## Переменные окружения
 
 | Переменная | Назначение |

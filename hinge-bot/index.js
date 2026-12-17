@@ -71,6 +71,18 @@ function saveStore(nextStore) {
 }
 
 const bot = new TelegramBot(process.env.BOT_TOKEN, { polling: true });
+const botCommands = [
+  { command: 'start', description: 'Открыть магазин' },
+  { command: 'buy', description: 'Купить звёзды' },
+  { command: 'balance', description: 'Показать баланс' },
+  { command: 'history', description: 'История операций' },
+  { command: 'promo', description: 'Активировать промокод' },
+  { command: 'help', description: 'Помощь по магазину' },
+];
+bot.setMyCommands(botCommands)
+  .then(() => bot.setChatMenuButton({ menu_button: { type: 'commands' } }))
+  .catch((error) => console.error('Failed to configure Telegram command menu:', error));
+
 const awaitingAccount = new Set();
 const awaitingAmount = new Set();
 const reviewingOrders = new Set();
@@ -816,6 +828,24 @@ bot.onText(/\/menu(?:@\w+)?/, async (msg) => {
   }
 });
 
+bot.onText(/\/buy(?:@\w+)?(?:\s|$)/, async (msg) => {
+  try {
+    await showPackages(msg.chat.id, getTelegramId(msg));
+  } catch (error) {
+    console.error('Failed to show stars packages:', error);
+    await bot.sendMessage(msg.chat.id, 'Не удалось загрузить пакеты. Попробуйте позже.');
+  }
+});
+
+bot.onText(/\/balance(?:@\w+)?(?:\s|$)/, async (msg) => {
+  try {
+    await showBalance(msg.chat.id, getTelegramId(msg));
+  } catch (error) {
+    console.error('Failed to show balance:', error);
+    await bot.sendMessage(msg.chat.id, 'Не удалось загрузить баланс. Попробуйте позже.');
+  }
+});
+
 bot.onText(/\/history(?:@\w+)?/, async (msg) => {
   try {
     await showHistory(msg.chat.id, getTelegramId(msg));
@@ -823,6 +853,21 @@ bot.onText(/\/history(?:@\w+)?/, async (msg) => {
     console.error('Failed to show transaction history:', error);
     await bot.sendMessage(msg.chat.id, 'Не удалось загрузить историю. Попробуйте позже.');
   }
+});
+
+bot.onText(/\/help(?:@\w+)?(?:\s|$)/, async (msg) => {
+  await bot.sendMessage(
+    msg.chat.id,
+    `${title}\n${divider}\n` +
+      '<b>Команды магазина</b>\n' +
+      '/buy — купить звёзды\n' +
+      '/balance — посмотреть баланс\n' +
+      '/history — последние операции\n' +
+      '/promo КОД — активировать промокод\n' +
+      '/help — эта справка\n' +
+      `${divider}\nВыберите раздел:`,
+    { parse_mode: 'HTML', reply_markup: menuKeyboard },
+  );
 });
 
 bot.onText(/\/promo(?:@\w+)?(?:\s+(.+))?/, async (msg, match) => {
