@@ -311,7 +311,13 @@ async function showHistory(chatId, telegramId) {
     const amount = Number(transaction.amount);
     const sign = amount > 0 ? '+' : '';
     const date = new Date(transaction.created_at).toLocaleString('ru-RU');
-    return `• <b>${sign}${escapeHtml(amount)} ⭐</b> — ${escapeHtml(transaction.reason || 'Операция')}\n  <i>${escapeHtml(date)}</i>`;
+    const reason = transaction.reason || 'Операция';
+    const label = /^purchase$/i.test(reason)
+      ? 'Покупка'
+      : /^promo(?::|$)/i.test(reason)
+        ? 'Введён промокод'
+        : reason;
+    return `• <b>${sign}${escapeHtml(amount)} ⭐</b> — ${escapeHtml(label)}\n  <i>${escapeHtml(date)}</i>`;
   });
   const history = entries.length ? entries.join('\n') : 'Пока операций нет. Ваши звёзды только начинают путь ✨';
 
