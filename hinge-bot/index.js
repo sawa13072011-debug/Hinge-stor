@@ -162,16 +162,37 @@ async function getLinkedUser(telegramId) {
   return { ...profile, balance: wallet?.balance ?? 0 };
 }
 
+function isIgnorableMessageEditError(error) {
+  const description = [
+    error?.response?.body?.description,
+    error?.message,
+  ].filter(Boolean).join('\n');
+  return /message (?:can't be edited|is not modified)/i.test(description);
+}
+
+async function editReplyMarkupIfChanged(message, replyMarkup) {
+  if (JSON.stringify(message.reply_markup ?? null) === JSON.stringify(replyMarkup)) {
+    return;
+  }
+
+  try {
+    await bot.editMessageReplyMarkup(replyMarkup, {
+      chat_id: message.chat.id,
+      message_id: message.message_id,
+    });
+  } catch (error) {
+    if (isIgnorableMessageEditError(error)) return;
+    throw error;
+  }
+}
+
 async function showMenu(chatId, prompt = '') {
   const message = await bot.sendMessage(
     chatId,
     `${title}\n${divider}${prompt ? `\n${prompt}` : ''}`,
     { parse_mode: 'HTML', reply_markup: { remove_keyboard: true } },
   );
-  await bot.editMessageReplyMarkup(
-    menuKeyboard,
-    { chat_id: chatId, message_id: message.message_id },
-  );
+  await editReplyMarkupIfChanged(message, menuKeyboard);
 }
 
 async function findHingeUser(account) {
@@ -773,10 +794,7 @@ async function reviewOrder(query, action, orderId) {
       );
     }
 
-    await bot.editMessageReplyMarkup(
-      { inline_keyboard: [] },
-      { chat_id: query.message.chat.id, message_id: query.message.message_id },
-    );
+    await editReplyMarkupIfChanged(query.message, { inline_keyboard: [] });
   } finally {
     reviewingOrders.delete(orderId);
   }
