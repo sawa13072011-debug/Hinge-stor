@@ -1,6 +1,9 @@
 const TelegramBot = require('node-telegram-bot-api');
 const { createClient } = require('@supabase/supabase-js');
 const WebSocket = require('ws');
+const fs = require('node:fs');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 
 const requiredEnv = [
   'BOT_TOKEN',
@@ -32,9 +35,42 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY,
   { realtime: { transport: WebSocket } },
 );
+const title = '<b>HINGE · Магазин</b>';
+const dataFile = process.env.BOT_DATA_PATH || path.join(__dirname, 'bot-data.json');
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function loadStore() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
+    if (!isRecord(parsed) || !isRecord(parsed.links) || !isRecord(parsed.orders)) {
+      throw new Error('Bot data file must contain links and orders objects');
+    }
+    return parsed;
+  } catch (error) {
+    if (error.code === 'ENOENT') return { links: {}, orders: {} };
+    throw new Error(`Unable to load bot data from ${dataFile}`, { cause: error });
+  }
+}
+
+let store = loadStore();
+
+function saveStore(nextStore) {
+  const temporaryFile = `${dataFile}.tmp`;
+  fs.mkdirSync(path.dirname(dataFile), { recursive: true });
+  fs.writeFileSync(temporaryFile, JSON.stringify(nextStore, null, 2), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  fs.renameSync(temporaryFile, dataFile);
+  store = nextStore;
+}
+
 const bot = new TelegramBot(process.env.BOT_TOKEN, { polling: true });
 const awaitingAccount = new Set();
-const title = '<b>HINGE · Магазин</b>';
+const reviewingOrders = new Set();
 
 const menuKeyboard = {
   inline_keyboard: [
@@ -62,14 +98,26 @@ function getTelegramId(msg) {
 }
 
 async function getLinkedUser(telegramId) {
-  const { data, error } = await supabase
-    .from('users')
-    .select('id, username, stars, telegram_id')
-    .eq('telegram_id', telegramId)
+  const profileId = store.links[telegramId];
+  if (!profileId) return null;
+
+  const { data: profile, error } = await supabase
+    .from('profiles')
+    .select('id, username, display_name')
+    .eq('id', profileId)
     .maybeSingle();
 
   if (error) throw error;
-  return data;
+  if (!profile) return null;
+
+  const { data: wallet, error: walletError } = await supabase
+    .from('star_wallets')
+    .select('balance')
+    .eq('user_id', profile.id)
+    .maybeSingle();
+
+  if (walletError) throw walletError;
+  return { ...profile, balance: wallet?.balance ?? 0 };
 }
 
 async function showMenu(chatId) {
@@ -90,8 +138,8 @@ async function findHingeUser(account) {
 
   if (!isExplicitUsername && (/^\d+$/.test(value) || /^[\da-f-]{36}$/i.test(value))) {
     const { data, error } = await supabase
-      .from('users')
-      .select('id, username, stars, telegram_id')
+      .from('profiles')
+      .select('id, username, display_name')
       .eq('id', value)
       .maybeSingle();
 
@@ -103,8 +151,8 @@ async function findHingeUser(account) {
   if (!/^[\w.]{1,32}$/.test(username)) return null;
 
   const { data, error } = await supabase
-    .from('users')
-    .select('id, username, stars, telegram_id')
+    .from('profiles')
+    .select('id, username, display_name')
     .eq('username', username)
     .maybeSingle();
 
@@ -124,7 +172,9 @@ async function bindAccount(msg, account) {
     return;
   }
 
-  if (user.telegram_id && String(user.telegram_id) !== telegramId) {
+  const otherTelegramId = Object.entries(store.links)
+    .find(([linkedTelegramId, profileId]) => profileId === user.id && linkedTelegramId !== telegramId)?.[0];
+  if (otherTelegramId) {
     await bot.sendMessage(
       msg.chat.id,
       'Этот аккаунт Hinge уже привязан к другому Telegram-аккаунту.',
@@ -132,34 +182,10 @@ async function bindAccount(msg, account) {
     return;
   }
 
-  if (!user.telegram_id) {
-    const { data, error } = await supabase
-      .from('users')
-      .update({ telegram_id: telegramId })
-      .eq('id', user.id)
-      .is('telegram_id', null)
-      .select('id')
-      .maybeSingle();
-
-    if (error) throw error;
-
-    if (!data) {
-      const { data: currentUser, error: lookupError } = await supabase
-        .from('users')
-        .select('telegram_id')
-        .eq('id', user.id)
-        .maybeSingle();
-
-      if (lookupError) throw lookupError;
-      if (String(currentUser?.telegram_id) !== telegramId) {
-        await bot.sendMessage(
-          msg.chat.id,
-          'Не удалось привязать аккаунт: он уже привязан к другому Telegram-аккаунту.',
-        );
-        return;
-      }
-    }
-  }
+  saveStore({
+    ...store,
+    links: { ...store.links, [telegramId]: user.id },
+  });
 
   awaitingAccount.delete(telegramId);
   await bot.sendMessage(
@@ -179,7 +205,7 @@ async function showBalance(chatId, telegramId) {
 
   await bot.sendMessage(
     chatId,
-    `${title}\n\n⭐ На вашем балансе: <b>${escapeHtml(user.stars ?? 0)}</b> звёзд`,
+    `${title}\n\n⭐ На вашем балансе: <b>${escapeHtml(user.balance)}</b> звёзд`,
     { parse_mode: 'HTML', reply_markup: menuButton },
   );
 }
@@ -217,19 +243,20 @@ async function createOrder(chatId, telegramId, packageIndex) {
     return;
   }
 
-  const { data: order, error } = await supabase
-    .from('hinge_star_orders')
-    .insert({
-      hinge_user_id: String(user.id),
-      hinge_username: user.username,
-      telegram_id: telegramId,
-      package_stars: selectedPackage.stars,
-      amount_rub: selectedPackage.price,
-    })
-    .select('id')
-    .single();
-
-  if (error) throw error;
+  const order = {
+    id: randomUUID(),
+    profile_id: user.id,
+    username: user.username,
+    telegram_id: telegramId,
+    package_stars: selectedPackage.stars,
+    amount_rub: selectedPackage.price,
+    status: 'pending_payment',
+    created_at: new Date().toISOString(),
+  };
+  saveStore({
+    ...store,
+    orders: { ...store.orders, [order.id]: order },
+  });
 
   await bot.sendMessage(
     chatId,
@@ -253,24 +280,18 @@ async function createOrder(chatId, telegramId, packageIndex) {
 }
 
 async function notifyAdmin(orderId) {
-  const { data: order, error } = await supabase
-    .from('hinge_star_orders')
-    .select('id, hinge_user_id, hinge_username, telegram_id, package_stars, amount_rub')
-    .eq('id', orderId)
-    .maybeSingle();
-
-  if (error) throw error;
+  const order = store.orders[orderId];
   if (!order) throw new Error(`Order ${orderId} was not found`);
 
-  const username = order.hinge_username
-    ? `@${escapeHtml(order.hinge_username)}`
+  const username = order.username
+    ? `@${escapeHtml(order.username)}`
     : 'не указан';
 
   await bot.sendMessage(
     adminId,
     `${title}\n\n` +
       `🧾 Запрос на проверку оплаты\n` +
-      `👤 Hinge: ${username} (ID: <code>${escapeHtml(order.hinge_user_id)}</code>)\n` +
+      `👤 Hinge: ${username} (ID: <code>${escapeHtml(order.profile_id)}</code>)\n` +
       `Telegram ID: <code>${escapeHtml(order.telegram_id)}</code>\n` +
       `💎 Пакет: <b>${order.package_stars} звёзд</b>\n` +
       `💰 Сумма: <b>${order.amount_rub} ₽</b>\n` +
@@ -288,44 +309,20 @@ async function notifyAdmin(orderId) {
 }
 
 async function markPaymentSent(chatId, telegramId, orderId) {
-  const { data: existing, error: lookupError } = await supabase
-    .from('hinge_star_orders')
-    .select('status')
-    .eq('id', orderId)
-    .eq('telegram_id', telegramId)
-    .maybeSingle();
-
-  if (lookupError) throw lookupError;
-  if (!existing) {
+  const existing = store.orders[orderId];
+  if (!existing || existing.telegram_id !== telegramId) {
     await bot.sendMessage(chatId, 'Заказ не найден или он принадлежит другому пользователю.');
     return;
   }
 
   if (existing.status === 'pending_payment') {
-    const { data, error } = await supabase
-      .from('hinge_star_orders')
-      .update({ status: 'awaiting_review' })
-      .eq('id', orderId)
-      .eq('telegram_id', telegramId)
-      .eq('status', 'pending_payment')
-      .select('id')
-      .maybeSingle();
-
-    if (error) throw error;
-    if (!data) {
-      const { data: refreshed, error: refreshError } = await supabase
-        .from('hinge_star_orders')
-        .select('status')
-        .eq('id', orderId)
-        .eq('telegram_id', telegramId)
-        .maybeSingle();
-
-      if (refreshError) throw refreshError;
-      if (refreshed?.status !== 'awaiting_review') {
-        await bot.sendMessage(chatId, 'Этот заказ уже обработан.');
-        return;
-      }
-    }
+    saveStore({
+      ...store,
+      orders: {
+        ...store.orders,
+        [orderId]: { ...existing, status: 'awaiting_review' },
+      },
+    });
   } else if (existing.status !== 'awaiting_review') {
     await bot.sendMessage(chatId, 'Этот заказ уже обработан.');
     return;
@@ -339,42 +336,170 @@ async function markPaymentSent(chatId, telegramId, orderId) {
   );
 }
 
+async function incrementWalletBalance(profileId, amount) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const { data: wallet, error: readError } = await supabase
+      .from('star_wallets')
+      .select('balance')
+      .eq('user_id', profileId)
+      .maybeSingle();
+
+    if (readError) throw readError;
+    if (!wallet) throw new Error(`Star wallet not found for profile ${profileId}`);
+
+    const balance = Number(wallet.balance);
+    if (!Number.isSafeInteger(balance)) {
+      throw new Error(`Invalid star balance for profile ${profileId}`);
+    }
+
+    let update = supabase
+      .from('star_wallets')
+      .update({ balance: balance + amount })
+      .eq('user_id', profileId);
+
+    update = wallet.balance === null
+      ? update.is('balance', null)
+      : update.eq('balance', wallet.balance);
+
+    const { data: updatedWallet, error: updateError } = await update
+      .select('balance')
+      .maybeSingle();
+
+    if (updateError) throw updateError;
+    if (updatedWallet) return balance + amount;
+  }
+
+  throw new Error(`Star wallet changed repeatedly for profile ${profileId}`);
+}
+
+async function insertStarTransaction(profileId, amount) {
+  const { error } = await supabase
+    .from('star_transactions')
+    .insert({ user_id: profileId, amount, type: 'purchase' });
+
+  if (error) throw error;
+}
+
 async function reviewOrder(query, action, orderId) {
   if (String(query.from.id) !== adminId) {
     await bot.sendMessage(query.message.chat.id, 'Эта кнопка доступна только администратору.');
     return;
   }
 
-  const { data, error } = await supabase.rpc('hinge_process_star_order', {
-    p_order_id: orderId,
-    p_action: action,
-    p_admin_id: adminId,
-  });
+  const order = store.orders[orderId];
+  if (!order) {
+    await bot.sendMessage(query.message.chat.id, 'Заказ не найден.');
+    return;
+  }
+  if (reviewingOrders.has(orderId)) {
+    await bot.sendMessage(query.message.chat.id, 'Заказ уже обрабатывается.');
+    return;
+  }
 
-  if (error) throw error;
-  const result = Array.isArray(data) ? data[0] : data;
-  if (!result) throw new Error(`No result returned for order ${orderId}`);
+  reviewingOrders.add(orderId);
+  try {
+    if (action === 'reject') {
+      if (order.status !== 'awaiting_review') {
+        await bot.sendMessage(query.message.chat.id, 'Этот заказ уже обработан или требует проверки.');
+        return;
+      }
 
-  const approved = result.order_status === 'approved';
+      saveStore({
+        ...store,
+        orders: {
+          ...store.orders,
+          [orderId]: {
+            ...order,
+            status: 'rejected',
+            reviewed_by: String(query.from.id),
+            reviewed_at: new Date().toISOString(),
+          },
+        },
+      });
 
-  await bot.sendMessage(
-    String(result.telegram_id),
-    approved
-      ? `✅ Оплата подтверждена! На ваш баланс начислено ${result.credited_stars} звёзд.`
-      : '❌ Оплату не удалось подтвердить. Звёзды не начислены. Если это ошибка, свяжитесь с поддержкой.',
-    { reply_markup: menuButton },
-  );
+      await bot.sendMessage(
+        order.telegram_id,
+        '❌ Оплату не удалось подтвердить. Звёзды не начислены. Если это ошибка, свяжитесь с поддержкой.',
+        { reply_markup: menuButton },
+      );
+      await bot.sendMessage(query.message.chat.id, '❌ Заказ отклонён. Звёзды не начислены.');
+    } else {
+      let currentOrder = store.orders[orderId];
 
-  await bot.editMessageReplyMarkup(
-    { inline_keyboard: [] },
-    { chat_id: query.message.chat.id, message_id: query.message.message_id },
-  );
-  await bot.sendMessage(
-    query.message.chat.id,
-    approved
-      ? `✅ Заказ подтверждён: начислено ${result.credited_stars} звёзд.`
-      : '❌ Заказ отклонён. Звёзды не начислены.',
-  );
+      if (currentOrder.status === 'awaiting_review') {
+        saveStore({
+          ...store,
+          orders: {
+            ...store.orders,
+            [orderId]: { ...currentOrder, status: 'processing' },
+          },
+        });
+
+        try {
+          await incrementWalletBalance(currentOrder.profile_id, currentOrder.package_stars);
+        } catch (error) {
+          saveStore({
+            ...store,
+            orders: {
+              ...store.orders,
+              [orderId]: { ...store.orders[orderId], status: 'manual_review' },
+            },
+          });
+          console.error(`Wallet update requires manual review for order ${orderId}:`, error);
+          await bot.sendMessage(
+            query.message.chat.id,
+            `⚠️ Не удалось надёжно обновить баланс для заказа ${orderId}. Проверьте кошелёк вручную; повторное подтверждение заблокировано.`,
+          );
+          return;
+        }
+
+        currentOrder = { ...store.orders[orderId], status: 'balance_updated' };
+        saveStore({
+          ...store,
+          orders: { ...store.orders, [orderId]: currentOrder },
+        });
+      } else if (currentOrder.status !== 'balance_updated') {
+        await bot.sendMessage(
+          query.message.chat.id,
+          currentOrder.status === 'processing' || currentOrder.status === 'manual_review'
+            ? '⚠️ Заказ требует ручной сверки. Не подтверждайте его повторно.'
+            : 'Этот заказ уже обработан.',
+        );
+        return;
+      }
+
+      await insertStarTransaction(currentOrder.profile_id, currentOrder.package_stars);
+      saveStore({
+        ...store,
+        orders: {
+          ...store.orders,
+          [orderId]: {
+            ...currentOrder,
+            status: 'approved',
+            reviewed_by: String(query.from.id),
+            reviewed_at: new Date().toISOString(),
+          },
+        },
+      });
+
+      await bot.sendMessage(
+        currentOrder.telegram_id,
+        `✅ Оплата подтверждена! На ваш баланс начислено ${currentOrder.package_stars} звёзд.`,
+        { reply_markup: menuButton },
+      );
+      await bot.sendMessage(
+        query.message.chat.id,
+        `✅ Заказ подтверждён: начислено ${currentOrder.package_stars} звёзд.`,
+      );
+    }
+
+    await bot.editMessageReplyMarkup(
+      { inline_keyboard: [] },
+      { chat_id: query.message.chat.id, message_id: query.message.message_id },
+    );
+  } finally {
+    reviewingOrders.delete(orderId);
+  }
 }
 
 bot.onText(/\/start(?:@\w+)?/, async (msg) => {

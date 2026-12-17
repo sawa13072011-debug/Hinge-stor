@@ -1,3 +1,5 @@
 node_modules/
 .env
 hinge-bot/.env
+hinge-bot/bot-data.json
+hinge-bot/bot-data.json.tmp
