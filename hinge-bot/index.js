@@ -45,12 +45,12 @@ function isRecord(value) {
 function loadStore() {
   try {
     const parsed = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
-    if (!isRecord(parsed) || !isRecord(parsed.orders) || (parsed.links && !isRecord(parsed.links))) {
+    if (!isRecord(parsed) || !isRecord(parsed.orders)) {
       throw new Error('Bot data file must contain an orders object');
     }
-    return { links: parsed.links || {}, orders: parsed.orders };
+    return { orders: parsed.orders };
   } catch (error) {
-    if (error.code === 'ENOENT') return { links: {}, orders: {} };
+    if (error.code === 'ENOENT') return { orders: {} };
     throw new Error(`Unable to load bot data from ${dataFile}`, { cause: error });
   }
 }
@@ -97,17 +97,24 @@ function getTelegramId(msg) {
   return String(msg.from.id);
 }
 
+function getTelegramIdNumber(telegramId) {
+  const numericId = Number(telegramId);
+  if (!Number.isSafeInteger(numericId) || numericId <= 0) {
+    throw new Error('Invalid Telegram user ID');
+  }
+  return numericId;
+}
+
 async function getLinkedUser(telegramId) {
   const { data: link, error: linkError } = await supabase
     .from('bot_links')
     .select('profile_id')
-    .eq('telegram_id', telegramId)
+    .eq('telegram_id', getTelegramIdNumber(telegramId))
     .maybeSingle();
 
   if (linkError) throw linkError;
 
-  const legacyProfileId = store.links[telegramId];
-  const profileId = link?.profile_id || legacyProfileId;
+  const profileId = link?.profile_id;
   if (!profileId) return null;
 
   const { data: profile, error } = await supabase
@@ -118,21 +125,6 @@ async function getLinkedUser(telegramId) {
 
   if (error) throw error;
   if (!profile) return null;
-
-  if (!link && legacyProfileId) {
-    const { error: migrationError } = await supabase
-      .from('bot_links')
-      .upsert(
-        { telegram_id: telegramId, profile_id: profile.id },
-        { onConflict: 'telegram_id' },
-      );
-
-    if (migrationError) throw migrationError;
-
-    const links = { ...store.links };
-    delete links[telegramId];
-    saveStore({ ...store, links });
-  }
 
   const { data: wallet, error: walletError } = await supabase
     .from('star_wallets')
@@ -204,9 +196,7 @@ async function bindAccount(msg, account) {
 
   if (existingLinkError) throw existingLinkError;
 
-  const legacyTelegramId = Object.entries(store.links)
-    .find(([linkedTelegramId, profileId]) => profileId === user.id && linkedTelegramId !== telegramId)?.[0];
-  if ((existingLink && String(existingLink.telegram_id) !== telegramId) || legacyTelegramId) {
+  if (existingLink && String(existingLink.telegram_id) !== telegramId) {
     await bot.sendMessage(
       msg.chat.id,
       'Этот аккаунт Hinge уже привязан к другому Telegram-аккаунту.',
@@ -217,17 +207,11 @@ async function bindAccount(msg, account) {
   const { error: bindError } = await supabase
     .from('bot_links')
     .upsert(
-      { telegram_id: telegramId, profile_id: user.id },
+      { telegram_id: getTelegramIdNumber(telegramId), profile_id: user.id },
       { onConflict: 'telegram_id' },
     );
 
   if (bindError) throw bindError;
-
-  if (store.links[telegramId]) {
-    const links = { ...store.links };
-    delete links[telegramId];
-    saveStore({ ...store, links });
-  }
 
   awaitingAccount.delete(telegramId);
   await bot.sendMessage(
