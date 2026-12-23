@@ -27,6 +27,10 @@ npm start
 `hinge-bot/` как корень проекта: там есть собственные `package.json`,
 `index.js` и `Dockerfile`.
 
+Оба `package.json` запускают `prestart`, который устанавливает production-
+зависимости перед `npm start`. Поэтому Bothost может использовать корень
+репозитория или подкаталог `hinge-bot/`.
+
 ## Команды Telegram
 
 При запуске бот регистрирует системное меню команд Telegram: `/buy`,
