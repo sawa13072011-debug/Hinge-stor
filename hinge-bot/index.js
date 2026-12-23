@@ -81,6 +81,8 @@ const adminInputStates = new Map();
 const reviewingOrders = new Set();
 const redeemingPromos = new Set();
 const processedCallbackIds = new Set();
+const paymentRequests = new Map();
+const completedPaymentOrderIds = new Set();
 const activeOrderStatuses = [
   'pending_payment',
   'awaiting_review',
@@ -147,6 +149,13 @@ function getTelegramIdNumber(telegramId) {
     throw new Error('Invalid Telegram user ID');
   }
   return numericId;
+}
+
+function markPaymentCompleted(orderId) {
+  completedPaymentOrderIds.add(orderId);
+  if (completedPaymentOrderIds.size > 10000) {
+    completedPaymentOrderIds.delete(completedPaymentOrderIds.values().next().value);
+  }
 }
 
 function isAdmin(telegramId) {
@@ -819,7 +828,7 @@ async function showOrder(chatId, order) {
     const description =
       order.purchase_type === collectibleOrderType
         ? `Юзернейм @${escapeHtml(order.collectible_username)} — ${Number(order.amount_rub).toLocaleString('ru-RU')} ₽`
-        : `Заказ ${order.id} — ${Number(order.package_stars).toLocaleString('ru-RU')} ⭐ за ${Number(order.amount_rub).toLocaleString('ru-RU')} ₽`;
+        : `Пакет ${Number(order.package_stars).toLocaleString('ru-RU')} ⭐ за ${Number(order.amount_rub).toLocaleString('ru-RU')} ₽`;
     const message = order.status === 'manual_review'
       ? `⚠️ ${description} требует ручной проверки администратором. Новый заказ пока нельзя создать.`
       : order.status === 'awaiting_review'
@@ -887,7 +896,7 @@ async function notifyAdmin(order) {
   );
 }
 
-async function markPaymentSent(chatId, telegramId, orderId) {
+async function processPaymentSent(chatId, telegramId, orderId) {
   const existing = await getOrderById(orderId);
   if (!existing || String(existing.telegram_id) !== String(telegramId)) {
     await bot.sendMessage(chatId, 'Заказ не найден или он принадлежит другому пользователю.');
@@ -896,7 +905,7 @@ async function markPaymentSent(chatId, telegramId, orderId) {
 
   if (existing.status !== 'pending_payment') {
     if (existing.status === 'awaiting_review') {
-      await bot.sendMessage(chatId, '⏳ Оплата уже отправлена администратору на проверку.');
+      markPaymentCompleted(orderId);
       return;
     }
     await bot.sendMessage(chatId, 'Этот заказ уже обработан.');
@@ -911,7 +920,7 @@ async function markPaymentSent(chatId, telegramId, orderId) {
   if (!awaitingReview) {
     const latestOrder = await getOrderById(orderId);
     if (latestOrder?.status === 'awaiting_review') {
-      await bot.sendMessage(chatId, '⏳ Оплата уже отправлена администратору на проверку.');
+      markPaymentCompleted(orderId);
       return;
     }
     await bot.sendMessage(chatId, 'Этот заказ уже обработан.');
@@ -930,6 +939,31 @@ async function markPaymentSent(chatId, telegramId, orderId) {
     '✅ Спасибо! Я передал информацию администратору. После проверки оплаты звёзды появятся на балансе.',
     { reply_markup: menuButton },
   );
+  markPaymentCompleted(orderId);
+}
+
+async function markPaymentSent(query, orderId) {
+  const chatId = query.message.chat.id;
+  const telegramId = String(query.from.id);
+  if (completedPaymentOrderIds.has(orderId)) {
+    await editReplyMarkupIfChanged(query.message, { inline_keyboard: [] });
+    return;
+  }
+
+  const activeRequest = paymentRequests.get(orderId);
+  if (activeRequest) {
+    await activeRequest;
+    return;
+  }
+
+  const request = processPaymentSent(chatId, telegramId, orderId);
+  paymentRequests.set(orderId, request);
+  try {
+    await request;
+    await editReplyMarkupIfChanged(query.message, { inline_keyboard: [] });
+  } finally {
+    paymentRequests.delete(orderId);
+  }
 }
 
 async function cancelOrder(query, orderId) {
@@ -1983,7 +2017,7 @@ bot.on('callback_query', async (query) => {
     } else if (query.data?.startsWith('pkg:')) {
       await createOrder(chatId, telegramId, Number(query.data.slice(4)));
     } else if (query.data?.startsWith('paid:')) {
-      await markPaymentSent(chatId, telegramId, query.data.slice(5));
+      await markPaymentSent(query, query.data.slice(5));
     } else if (query.data?.startsWith('cancel:')) {
       await cancelOrder(query, query.data.slice(7));
     } else {
