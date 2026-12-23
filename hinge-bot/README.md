@@ -45,6 +45,9 @@ npm start
 
 Dockerfile внутри `hinge-bot/` запускает `node index.js`.
 
+Скрипт `prestart` устанавливает production-зависимости перед `npm start`,
+поэтому Bothost не должен пропускать `npm install`.
+
 ## Команды Telegram
 
 При запуске бот регистрирует системное меню команд Telegram: `/buy`,

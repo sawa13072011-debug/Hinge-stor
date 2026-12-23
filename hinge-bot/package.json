@@ -5,6 +5,7 @@
   "description": "Telegram bot for purchasing Hinge stars",
   "main": "index.js",
   "scripts": {
+    "prestart": "npm install --omit=dev --no-audit --no-fund --package-lock=false",
     "start": "node index.js"
   },
   "engines": {
