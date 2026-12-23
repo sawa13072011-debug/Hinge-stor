@@ -66,11 +66,15 @@ const botCommands = [
   { command: 'balance', description: 'Показать баланс' },
   { command: 'history', description: 'История операций' },
   { command: 'unlink', description: 'Отвязать аккаунт Hinge' },
-  { command: 'admin', description: 'Админ-панель' },
   { command: 'promo', description: 'Активировать промокод' },
   { command: 'help', description: 'Помощь по магазину' },
 ];
+const adminCommand = { command: 'admin', description: 'Админ-панель' };
 const telegramConfiguration = bot.setMyCommands(botCommands)
+  .then(() => bot.setMyCommands(
+    [...botCommands, adminCommand],
+    { scope: { type: 'chat', chat_id: Number(adminId) } },
+  ))
   .then(() => bot.setChatMenuButton({ menu_button: { type: 'commands' } }))
   .catch((error) => console.error('Failed to configure Telegram command menu:', error));
 
@@ -99,7 +103,6 @@ const menuKeyboard = {
     [{ text: '⭐ Баланс', callback_data: 'balance' }, { text: '💎 Купить звёзды', callback_data: 'buy' }],
     [{ text: '🏷️ Купить юзернейм', callback_data: 'collectible_buy' }, { text: '📜 История', callback_data: 'history' }],
     [{ text: '👤 Профиль', callback_data: 'profile' }, { text: '🌐 Открыть Hinge · SOON', url: hingeUrl }],
-    [{ text: '🛠️ Админка', callback_data: 'admin' }],
   ],
 };
 
@@ -160,6 +163,16 @@ function markPaymentCompleted(orderId) {
 
 function isAdmin(telegramId) {
   return String(telegramId) === adminId;
+}
+
+function getMenuKeyboard(telegramId) {
+  const keyboard = {
+    inline_keyboard: menuKeyboard.inline_keyboard.map((row) => [...row]),
+  };
+  if (isAdmin(telegramId)) {
+    keyboard.inline_keyboard.push([{ text: '🛠️ Админка', callback_data: 'admin' }]);
+  }
+  return keyboard;
 }
 
 async function getBotSetting(key, fallback) {
@@ -360,13 +373,13 @@ async function editReplyMarkupIfChanged(message, replyMarkup) {
   }
 }
 
-async function showMenu(chatId, prompt = '') {
+async function showMenu(chatId, prompt = '', telegramId = null) {
   const text = `${title}\n${divider}\n✨ Выберите раздел магазина:${prompt ? `\n${prompt}` : ''}`;
   if (!text.trim()) return;
 
   await bot.sendMessage(chatId, text, {
     parse_mode: 'HTML',
-    reply_markup: menuKeyboard,
+    reply_markup: getMenuKeyboard(telegramId),
   });
 }
 
@@ -425,7 +438,7 @@ async function bindAccount(msg, account) {
   await bot.sendMessage(
     msg.chat.id,
     `${title}\n\n✅ Аккаунт${user.username ? ` <b>@${escapeHtml(user.username)}</b>` : ''} привязан.`,
-    { parse_mode: 'HTML', reply_markup: menuKeyboard },
+    { parse_mode: 'HTML', reply_markup: getMenuKeyboard(telegramId) },
   );
 }
 
@@ -447,7 +460,7 @@ async function unlinkAccount(chatId, telegramId) {
   await bot.sendMessage(
     chatId,
     '✅ Аккаунт Hinge отвязан.',
-    { reply_markup: menuKeyboard },
+    { reply_markup: getMenuKeyboard(telegramId) },
   );
 }
 
@@ -993,7 +1006,7 @@ async function cancelOrder(query, orderId) {
   await bot.sendMessage(
     chatId,
     '✅ Заказ отменён. Теперь можно создать новый.',
-    { reply_markup: menuKeyboard },
+    { reply_markup: getMenuKeyboard(telegramId) },
   );
   await editReplyMarkupIfChanged(query.message, { inline_keyboard: [] });
 }
@@ -1802,7 +1815,7 @@ bot.onText(/\/start(?:@\w+)?/, async (msg) => {
     const profileId = await getLinkedProfileId(telegramId);
     if (profileId) {
       awaitingAccount.delete(telegramId);
-      await showMenu(msg.chat.id);
+      await showMenu(msg.chat.id, '', telegramId);
       return;
     }
 
@@ -1810,6 +1823,7 @@ bot.onText(/\/start(?:@\w+)?/, async (msg) => {
     await showMenu(
       msg.chat.id,
       'Чтобы привязать аккаунт Hinge, отправьте ваш @username.',
+      telegramId,
     );
   } catch (error) {
     console.error('Failed to handle /start:', error);
@@ -1819,7 +1833,7 @@ bot.onText(/\/start(?:@\w+)?/, async (msg) => {
 
 bot.onText(/\/menu(?:@\w+)?/, async (msg) => {
   try {
-    await showMenu(msg.chat.id);
+    await showMenu(msg.chat.id, '', getTelegramId(msg));
   } catch (error) {
     console.error('Failed to show menu:', error);
   }
@@ -1871,6 +1885,7 @@ bot.onText(/\/unlink(?:@\w+)?(?:\s|$)/, async (msg) => {
 });
 
 bot.onText(/\/help(?:@\w+)?(?:\s|$)/, async (msg) => {
+  const telegramId = getTelegramId(msg);
   await bot.sendMessage(
     msg.chat.id,
     `${title}\n${divider}\n` +
@@ -1879,11 +1894,14 @@ bot.onText(/\/help(?:@\w+)?(?:\s|$)/, async (msg) => {
       '/balance — посмотреть баланс\n' +
       '/history — последние операции\n' +
       '/unlink — отвязать аккаунт Hinge\n' +
-      '/admin — админ-панель\n' +
+      (isAdmin(telegramId) ? '/admin — админ-панель\n' : '') +
       '/promo КОД — активировать промокод\n' +
       '/help — эта справка\n' +
       `${divider}\nВыберите раздел:`,
-    { parse_mode: 'HTML', reply_markup: menuKeyboard },
+    {
+      parse_mode: 'HTML',
+      reply_markup: getMenuKeyboard(telegramId),
+    },
   );
 });
 
@@ -1912,7 +1930,7 @@ bot.on('message', async (msg) => {
     awaitingAccount.delete(telegramId);
     adminInputStates.delete(telegramId);
     try {
-      await showMenu(msg.chat.id);
+      await showMenu(msg.chat.id, '', telegramId);
     } catch (error) {
       console.error('Failed to show menu:', error);
     }
@@ -1999,7 +2017,7 @@ bot.on('callback_query', async (query) => {
       awaitingAmount.delete(telegramId);
       awaitingCollectibleUsername.delete(telegramId);
       adminInputStates.delete(telegramId);
-      await showMenu(chatId);
+      await showMenu(chatId, '', telegramId);
     } else if (query.data === 'balance') {
       await showBalance(chatId, telegramId);
     } else if (query.data === 'buy') {
