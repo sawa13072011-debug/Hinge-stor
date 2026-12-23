@@ -177,6 +177,7 @@ async function saveBotSetting(key, value) {
 
 function normalizeStarPackages(value) {
   if (!Array.isArray(value)) return defaultPackages;
+  if (value.length === 0) return defaultPackages;
   const normalized = value.map((item) => ({
     stars: Number(item?.stars),
     price: Number(item?.price),
@@ -541,8 +542,14 @@ async function showPackages(chatId, telegramId) {
   );
 }
 
-function getPrice(stars) {
-  return Math.ceil(stars / 10);
+function getCustomStarsPrice(stars, currentPackages) {
+  const exactPackage = currentPackages.find((item) => item.stars === stars);
+  if (exactPackage) return exactPackage.price;
+
+  const referencePackage = currentPackages.reduce((closest, item) => (
+    Math.abs(item.stars - stars) < Math.abs(closest.stars - stars) ? item : closest
+  ));
+  return Math.ceil(stars * referencePackage.price / referencePackage.stars);
 }
 
 async function promptCustomAmount(chatId, telegramId) {
@@ -558,7 +565,7 @@ async function promptCustomAmount(chatId, telegramId) {
   await bot.sendMessage(
     chatId,
     `${title}\n${divider}\n✏️ Отправьте целое количество звёзд.\n` +
-      'Цена — 10 ₽ за 100 звёзд, сумма округляется вверх до целого рубля.',
+      'Цена рассчитывается пропорционально актуальным пакетам и округляется вверх до рубля.',
     { parse_mode: 'HTML', reply_markup: menuButton },
   );
 }
@@ -764,7 +771,7 @@ async function createOrder(chatId, telegramId, packageIndex, customStars = null)
   const currentPackages = await getStarPackages();
   const selectedPackage = customStars === null
     ? currentPackages[packageIndex]
-    : { stars: customStars, price: getPrice(customStars) };
+    : { stars: customStars, price: getCustomStarsPrice(customStars, currentPackages) };
   if (!selectedPackage) throw new Error('Unknown stars package');
 
   const user = await getLinkedUser(telegramId);
@@ -1667,6 +1674,10 @@ async function handleAdminCallback(query) {
     const index = Number(data.slice('admin:pkg_delete:'.length));
     const currentPackages = await getStarPackages();
     if (!Number.isInteger(index) || !currentPackages[index]) return;
+    if (currentPackages.length === 1) {
+      await bot.sendMessage(chatId, 'Нельзя удалить последний пакет.');
+      return;
+    }
     currentPackages.splice(index, 1);
     await saveBotSetting('star_packages', currentPackages);
     await showAdminStarPackages(chatId, telegramId);
