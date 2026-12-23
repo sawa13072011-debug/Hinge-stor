@@ -25,6 +25,7 @@ create table if not exists public.bot_orders (
       'balance_updated',
       'approved',
       'rejected',
+      'cancelled',
       'manual_review'
     )
   ),
@@ -41,6 +42,24 @@ alter table public.bot_orders
 
 alter table public.bot_orders
   alter column package_stars drop not null;
+
+alter table public.bot_orders
+  drop constraint if exists bot_orders_status_check;
+
+alter table public.bot_orders
+  add constraint bot_orders_status_check
+  check (
+    status in (
+      'pending_payment',
+      'awaiting_review',
+      'processing',
+      'balance_updated',
+      'approved',
+      'rejected',
+      'cancelled',
+      'manual_review'
+    )
+  );
 
 do $$
 begin

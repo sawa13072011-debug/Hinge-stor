@@ -95,8 +95,8 @@ const divider = '<code>━━━━━━━━━━━━━━━━</code>';
 const menuKeyboard = {
   inline_keyboard: [
     [{ text: '⭐ Баланс', callback_data: 'balance' }, { text: '💎 Купить звёзды', callback_data: 'buy' }],
-    [{ text: '📜 История', callback_data: 'history' }, { text: '👤 Профиль', callback_data: 'profile' }],
-    [{ text: '🏷️ Купить юзернейм', callback_data: 'collectible_buy' }, { text: '🌐 Открыть Hinge · SOON', url: hingeUrl }],
+    [{ text: '🏷️ Купить юзернейм', callback_data: 'collectible_buy' }, { text: '📜 История', callback_data: 'history' }],
+    [{ text: '👤 Профиль', callback_data: 'profile' }, { text: '🌐 Открыть Hinge · SOON', url: hingeUrl }],
     [{ text: '🛠️ Админка', callback_data: 'admin' }],
   ],
 };
@@ -847,7 +847,10 @@ async function showOrder(chatId, order) {
       parse_mode: 'HTML',
       reply_markup: {
         inline_keyboard: [
-          [{ text: 'Я перевёл', callback_data: `paid:${order.id}` }],
+          [
+            { text: '✅ Я перевёл', callback_data: `paid:${order.id}` },
+            { text: '❌ Отменить', callback_data: `cancel:${order.id}` },
+          ],
           [{ text: '🏠 Меню', callback_data: 'menu' }],
         ],
       },
@@ -927,6 +930,38 @@ async function markPaymentSent(chatId, telegramId, orderId) {
     '✅ Спасибо! Я передал информацию администратору. После проверки оплаты звёзды появятся на балансе.',
     { reply_markup: menuButton },
   );
+}
+
+async function cancelOrder(query, orderId) {
+  const chatId = query.message.chat.id;
+  const telegramId = String(query.from.id);
+  const existing = await getOrderById(orderId);
+  if (!existing || String(existing.telegram_id) !== String(telegramId)) {
+    await bot.sendMessage(chatId, 'Заказ не найден или он принадлежит другому пользователю.');
+    return;
+  }
+
+  if (existing.status !== 'pending_payment') {
+    await bot.sendMessage(chatId, 'Этот заказ уже нельзя отменить.');
+    return;
+  }
+
+  const cancelled = await updateOrder(
+    orderId,
+    { status: 'cancelled' },
+    'pending_payment',
+  );
+  if (!cancelled) {
+    await bot.sendMessage(chatId, 'Этот заказ уже обработан.');
+    return;
+  }
+
+  await bot.sendMessage(
+    chatId,
+    '✅ Заказ отменён. Теперь можно создать новый.',
+    { reply_markup: menuKeyboard },
+  );
+  await editReplyMarkupIfChanged(query.message, { inline_keyboard: [] });
 }
 
 async function incrementWalletBalance(profileId, amount) {
@@ -1324,6 +1359,7 @@ function formatAdminStatus(status) {
     balance_updated: 'Баланс обновлён',
     approved: 'Подтверждён',
     rejected: 'Отклонён',
+    cancelled: 'Отменён',
     manual_review: 'Ручная проверка',
   };
   return labels[status] || status;
@@ -1948,6 +1984,8 @@ bot.on('callback_query', async (query) => {
       await createOrder(chatId, telegramId, Number(query.data.slice(4)));
     } else if (query.data?.startsWith('paid:')) {
       await markPaymentSent(chatId, telegramId, query.data.slice(5));
+    } else if (query.data?.startsWith('cancel:')) {
+      await cancelOrder(query, query.data.slice(7));
     } else {
       const reviewMatch = query.data?.match(/^review:(approve|reject):([0-9a-f-]{36})$/i);
       if (reviewMatch) {
