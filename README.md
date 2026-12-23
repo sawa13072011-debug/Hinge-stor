@@ -30,8 +30,10 @@ npm start
 ## Команды Telegram
 
 При запуске бот регистрирует системное меню команд Telegram: `/buy`,
-`/balance`, `/history`, `/unlink`, `/promo КОД` и `/help` (также `/start`).
+`/balance`, `/history`, `/unlink`, `/admin`, `/promo КОД` и `/help`
+(также `/start`).
 Для привязки отправьте `@username`; `/unlink` отвязывает аккаунт Hinge.
+Администратор с `ADMIN_ID` может открыть `/admin` или кнопку «Админка».
 
 ## Переменные окружения
 
@@ -48,7 +50,8 @@ npm start
 ## Хранение данных
 
 Выполните SQL из [hinge-bot/schema.sql](./hinge-bot/schema.sql), чтобы создать
-отдельные таблицы `bot_links`, `bot_orders`, `promo_codes` и `promo_redemptions`.
+отдельные таблицы `bot_links`, `bot_orders`, `bot_settings`, `promo_codes` и
+`promo_redemptions`.
 Существующие таблицы `profiles`, `star_wallets` и `star_transactions` не
 изменяются. Привязки хранятся в `bot_links`, заказы — в `bot_orders`.
 Ограничение таблицы не допускает несколько активных заказов одного Telegram

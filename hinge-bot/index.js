@@ -24,12 +24,13 @@ if (!/^\d+$/.test(adminId)) {
   throw new Error('ADMIN_ID must be a Telegram numeric ID');
 }
 
-const packages = [
+const defaultPackages = [
   { stars: 100, price: 10 },
   { stars: 500, price: 50 },
   { stars: 1000, price: 100 },
   { stars: 5000, price: 500 },
 ];
+const defaultCollectiblePrices = { four: 50, five: 30, long: 39 };
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
@@ -65,6 +66,7 @@ const botCommands = [
   { command: 'balance', description: 'Показать баланс' },
   { command: 'history', description: 'История операций' },
   { command: 'unlink', description: 'Отвязать аккаунт Hinge' },
+  { command: 'admin', description: 'Админ-панель' },
   { command: 'promo', description: 'Активировать промокод' },
   { command: 'help', description: 'Помощь по магазину' },
 ];
@@ -75,6 +77,7 @@ const telegramConfiguration = bot.setMyCommands(botCommands)
 const awaitingAccount = new Set();
 const awaitingAmount = new Set();
 const awaitingCollectibleUsername = new Set();
+const adminInputStates = new Map();
 const reviewingOrders = new Set();
 const redeemingPromos = new Set();
 const processedCallbackIds = new Set();
@@ -94,6 +97,7 @@ const menuKeyboard = {
     [{ text: '⭐ Баланс', callback_data: 'balance' }, { text: '💎 Купить звёзды', callback_data: 'buy' }],
     [{ text: '📜 История', callback_data: 'history' }, { text: '👤 Профиль', callback_data: 'profile' }],
     [{ text: '🏷️ Купить юзернейм', callback_data: 'collectible_buy' }, { text: '🌐 Открыть Hinge · SOON', url: hingeUrl }],
+    [{ text: '🛠️ Админка', callback_data: 'admin' }],
   ],
 };
 
@@ -111,6 +115,16 @@ const menuButton = {
 const profileKeyboard = {
   inline_keyboard: [
     [{ text: '🔓 Отвязать аккаунт', callback_data: 'unlink' }],
+    [{ text: '🏠 Меню', callback_data: 'menu' }],
+  ],
+};
+
+const adminMenuKeyboard = {
+  inline_keyboard: [
+    [{ text: '🏷️ Цены юзернеймов', callback_data: 'admin:username_prices' }],
+    [{ text: '💎 Цены на звёзды', callback_data: 'admin:star_packages' }],
+    [{ text: '🏷️ Коллекционные юзернеймы', callback_data: 'admin:collectibles:0' }],
+    [{ text: '🧾 Заказы', callback_data: 'admin:orders:0' }],
     [{ text: '🏠 Меню', callback_data: 'menu' }],
   ],
 };
@@ -133,6 +147,70 @@ function getTelegramIdNumber(telegramId) {
     throw new Error('Invalid Telegram user ID');
   }
   return numericId;
+}
+
+function isAdmin(telegramId) {
+  return String(telegramId) === adminId;
+}
+
+async function getBotSetting(key, fallback) {
+  const { data, error } = await supabase
+    .from('bot_settings')
+    .select('value')
+    .eq('key', key)
+    .maybeSingle();
+
+  if (error) throw error;
+  return data?.value ?? fallback;
+}
+
+async function saveBotSetting(key, value) {
+  const { error } = await supabase
+    .from('bot_settings')
+    .upsert(
+      { key, value, updated_at: new Date().toISOString() },
+      { onConflict: 'key' },
+    );
+
+  if (error) throw error;
+}
+
+function normalizeStarPackages(value) {
+  if (!Array.isArray(value)) return defaultPackages;
+  const normalized = value.map((item) => ({
+    stars: Number(item?.stars),
+    price: Number(item?.price),
+  }));
+  if (
+    normalized.some((item) => (
+      !Number.isSafeInteger(item.stars) ||
+      item.stars <= 0 ||
+      !Number.isSafeInteger(item.price) ||
+      item.price <= 0
+    ))
+  ) {
+    return defaultPackages;
+  }
+  return normalized;
+}
+
+async function getStarPackages() {
+  const value = await getBotSetting('star_packages', defaultPackages);
+  return normalizeStarPackages(value);
+}
+
+async function getCollectiblePrices() {
+  const value = await getBotSetting('collectible_prices', defaultCollectiblePrices);
+  if (!isRecord(value)) return defaultCollectiblePrices;
+  const prices = {
+    four: Number(value.four),
+    five: Number(value.five),
+    long: Number(value.long),
+  };
+  if (Object.values(prices).some((price) => !Number.isSafeInteger(price) || price <= 0)) {
+    return defaultCollectiblePrices;
+  }
+  return prices;
 }
 
 async function getLinkedProfileId(telegramId) {
@@ -445,7 +523,8 @@ async function showPackages(chatId, telegramId) {
     return;
   }
 
-  const rows = packages.map((item, index) => [
+  const currentPackages = await getStarPackages();
+  const rows = currentPackages.map((item, index) => [
     {
       text: `${item.stars} ⭐ — ${item.price} ₽`,
       callback_data: `pkg:${index}`,
@@ -457,7 +536,7 @@ async function showPackages(chatId, telegramId) {
   await bot.sendMessage(
     chatId,
     `${title}\n${divider}\n💎 <b>Выберите пакет звёзд</b>\n` +
-      'Цена: 10 ₽ за каждые 100 звёзд.',
+      'Ниже доступны настроенные пакеты.',
     { parse_mode: 'HTML', reply_markup: { inline_keyboard: rows } },
   );
 }
@@ -504,11 +583,12 @@ async function promptCollectibleUsername(chatId, telegramId) {
   );
 }
 
-function getCollectibleUsernamePrice(username) {
+async function getCollectibleUsernamePrice(username) {
   const length = Array.from(username).length;
-  if (length === 4) return 50;
-  if (length === 5) return 30;
-  return 39;
+  const prices = await getCollectiblePrices();
+  if (length === 4) return prices.four;
+  if (length === 5) return prices.five;
+  return prices.long;
 }
 
 function escapeLikePattern(value) {
@@ -647,7 +727,7 @@ async function createCollectibleOrder(chatId, telegramId, submittedUsername) {
     purchase_type: collectibleOrderType,
     collectible_username: desiredUsername,
     package_stars: null,
-    amount_rub: getCollectibleUsernamePrice(desiredUsername),
+    amount_rub: await getCollectibleUsernamePrice(desiredUsername),
     status: 'pending_payment',
     created_at: new Date().toISOString(),
   };
@@ -681,8 +761,9 @@ async function createCollectibleOrder(chatId, telegramId, submittedUsername) {
 }
 
 async function createOrder(chatId, telegramId, packageIndex, customStars = null) {
+  const currentPackages = await getStarPackages();
   const selectedPackage = customStars === null
-    ? packages[packageIndex]
+    ? currentPackages[packageIndex]
     : { stars: customStars, price: getPrice(customStars) };
   if (!selectedPackage) throw new Error('Unknown stars package');
 
@@ -1228,6 +1309,410 @@ async function reviewOrder(query, action, orderId) {
   }
 }
 
+function formatAdminStatus(status) {
+  const labels = {
+    pending_payment: 'Ожидает оплаты',
+    awaiting_review: 'На проверке',
+    processing: 'Обрабатывается',
+    balance_updated: 'Баланс обновлён',
+    approved: 'Подтверждён',
+    rejected: 'Отклонён',
+    manual_review: 'Ручная проверка',
+  };
+  return labels[status] || status;
+}
+
+function parsePositiveInteger(value) {
+  if (!/^\d+$/.test(String(value).trim())) return null;
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number > 0 ? number : null;
+}
+
+async function requireAdmin(chatId, telegramId) {
+  if (isAdmin(telegramId)) return true;
+  await bot.sendMessage(chatId, 'Нет доступа.');
+  return false;
+}
+
+async function showAdminMenu(chatId, telegramId) {
+  if (!await requireAdmin(chatId, telegramId)) return;
+  await bot.sendMessage(
+    chatId,
+    `${title}\n${divider}\n🛠️ <b>Админ-панель</b>\nВыберите раздел.`,
+    { parse_mode: 'HTML', reply_markup: adminMenuKeyboard },
+  );
+}
+
+async function showAdminUsernamePrices(chatId, telegramId) {
+  if (!await requireAdmin(chatId, telegramId)) return;
+  const prices = await getCollectiblePrices();
+  await bot.sendMessage(
+    chatId,
+    `${title}\n${divider}\n🏷️ <b>Цены на юзернеймы</b>\n\n` +
+      `4 символа — <b>${prices.four} ₽</b>\n` +
+      `5 символов — <b>${prices.five} ₽</b>\n` +
+      `Больше 5 — <b>${prices.long} ₽</b>`,
+    {
+      parse_mode: 'HTML',
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: `4 символа: ${prices.four} ₽`, callback_data: 'admin:username_price:four' }],
+          [{ text: `5 символов: ${prices.five} ₽`, callback_data: 'admin:username_price:five' }],
+          [{ text: `Больше 5: ${prices.long} ₽`, callback_data: 'admin:username_price:long' }],
+          [{ text: '⬅️ Админка', callback_data: 'admin:menu' }],
+        ],
+      },
+    },
+  );
+}
+
+async function showAdminStarPackages(chatId, telegramId) {
+  if (!await requireAdmin(chatId, telegramId)) return;
+  const currentPackages = await getStarPackages();
+  const rows = currentPackages.map((item, index) => [
+    { text: `${item.stars} ⭐ — ${item.price} ₽`, callback_data: `admin:pkg_edit:${index}` },
+    { text: '🗑️', callback_data: `admin:pkg_delete:${index}` },
+  ]);
+  rows.push([{ text: '➕ Добавить пакет', callback_data: 'admin:pkg_add' }]);
+  rows.push([{ text: '⬅️ Админка', callback_data: 'admin:menu' }]);
+
+  await bot.sendMessage(
+    chatId,
+    `${title}\n${divider}\n💎 <b>Цены на звёзды</b>\nНажмите пакет для редактирования.`,
+    { parse_mode: 'HTML', reply_markup: { inline_keyboard: rows } },
+  );
+}
+
+async function showAdminCollectibles(chatId, telegramId, page = 0) {
+  if (!await requireAdmin(chatId, telegramId)) return;
+  const { data, error } = await supabase
+    .from('collectible_usernames')
+    .select('username, owner_id, price, purchased_at')
+    .order('username', { ascending: true });
+
+  if (error) throw error;
+  const rows = data || [];
+  const pageSize = 5;
+  const currentPage = Math.max(0, Number(page) || 0);
+  const offset = currentPage * pageSize;
+  const visible = rows.slice(offset, offset + pageSize);
+  const buttons = visible.map((row) => [{
+    text: `@${row.username}${row.owner_id ? ' · выдан' : ' · свободен'}`,
+    callback_data: `admin:collectible:${row.username}`,
+  }]);
+
+  const navigation = [];
+  if (offset > 0) {
+    navigation.push({ text: '⬅️ Назад', callback_data: `admin:collectibles:${currentPage - 1}` });
+  }
+  if (offset + pageSize < rows.length) {
+    navigation.push({ text: 'Вперёд ➡️', callback_data: `admin:collectibles:${currentPage + 1}` });
+  }
+  if (navigation.length) buttons.push(navigation);
+  buttons.push([{ text: '⬅️ Админка', callback_data: 'admin:menu' }]);
+
+  const list = visible.length
+    ? visible.map((row) => (
+      `• @${escapeHtml(row.username)} — ${row.owner_id ? 'выдан' : 'свободен'}`
+    )).join('\n')
+    : 'Записей нет.';
+
+  await bot.sendMessage(
+    chatId,
+    `${title}\n${divider}\n🏷️ <b>Коллекционные юзернеймы</b>\nВсего: ${rows.length}\n\n${list}`,
+    { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } },
+  );
+}
+
+async function showAdminCollectibleDetail(chatId, telegramId, username) {
+  if (!await requireAdmin(chatId, telegramId)) return;
+  const { data, error } = await supabase
+    .from('collectible_usernames')
+    .select('username, owner_id, price, purchased_at')
+    .eq('username', username)
+    .maybeSingle();
+
+  if (error) throw error;
+  if (!data) {
+    await bot.sendMessage(chatId, 'Запись не найдена.');
+    return;
+  }
+
+  const purchasedAt = data.purchased_at
+    ? new Date(data.purchased_at).toISOString()
+    : 'не указана';
+  await bot.sendMessage(
+    chatId,
+    `${title}\n${divider}\n🏷️ <b>@${escapeHtml(data.username)}</b>\n\n` +
+      `Владелец: <code>${escapeHtml(data.owner_id || 'свободен')}</code>\n` +
+      `Цена: <b>${escapeHtml(data.price ?? 'не указана')}</b> ₽\n` +
+      `Дата покупки: <code>${escapeHtml(purchasedAt)}</code>`,
+    {
+      parse_mode: 'HTML',
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: '👤 Выдать профилю', callback_data: `admin:collectible_grant:${username}` }],
+          [{ text: '🔓 Забрать', callback_data: `admin:collectible_take:${username}` }],
+          [{ text: '✏️ Изменить цену', callback_data: `admin:collectible_price:${username}` }],
+          [{ text: '📅 Изменить дату', callback_data: `admin:collectible_date:${username}` }],
+          [{ text: '🗑️ Удалить запись', callback_data: `admin:collectible_delete:${username}` }],
+          [{ text: '⬅️ К списку', callback_data: 'admin:collectibles:0' }],
+        ],
+      },
+    },
+  );
+}
+
+async function showAdminOrders(chatId, telegramId, page = 0) {
+  if (!await requireAdmin(chatId, telegramId)) return;
+  const { data, error } = await supabase
+    .from('bot_orders')
+    .select('*')
+    .order('created_at', { ascending: false });
+
+  if (error) throw error;
+  const rows = data || [];
+  const pageSize = 5;
+  const currentPage = Math.max(0, Number(page) || 0);
+  const offset = currentPage * pageSize;
+  const visible = rows.slice(offset, offset + pageSize);
+  const buttons = visible.map((order) => [{
+    text: `${formatAdminStatus(order.status)} · ${order.id.slice(0, 8)}`,
+    callback_data: `admin:order:${order.id}`,
+  }]);
+
+  const navigation = [];
+  if (offset > 0) {
+    navigation.push({ text: '⬅️ Назад', callback_data: `admin:orders:${currentPage - 1}` });
+  }
+  if (offset + pageSize < rows.length) {
+    navigation.push({ text: 'Вперёд ➡️', callback_data: `admin:orders:${currentPage + 1}` });
+  }
+  if (navigation.length) buttons.push(navigation);
+  buttons.push([{ text: '⬅️ Админка', callback_data: 'admin:menu' }]);
+
+  const list = visible.length
+    ? visible.map((order) => (
+      `• <code>${escapeHtml(order.id.slice(0, 8))}</code> — ${escapeHtml(formatAdminStatus(order.status))}`
+    )).join('\n')
+    : 'Заказов нет.';
+
+  await bot.sendMessage(
+    chatId,
+    `${title}\n${divider}\n🧾 <b>Заказы</b>\nВсего: ${rows.length}\n\n${list}`,
+    { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } },
+  );
+}
+
+async function showAdminOrderDetail(chatId, telegramId, orderId) {
+  if (!await requireAdmin(chatId, telegramId)) return;
+  const order = await getOrderById(orderId);
+  if (!order) {
+    await bot.sendMessage(chatId, 'Заказ не найден.');
+    return;
+  }
+
+  const purchase = order.purchase_type === collectibleOrderType
+    ? `🏷️ Юзернейм: <b>@${escapeHtml(order.collectible_username)}</b>`
+    : `💎 Звёзды: <b>${escapeHtml(order.package_stars)}</b>`;
+  const buttons = [];
+  if (order.status === 'awaiting_review') {
+    buttons.push([
+      { text: '✅ Подтвердить', callback_data: `review:approve:${order.id}` },
+      { text: '❌ Отклонить', callback_data: `review:reject:${order.id}` },
+    ]);
+  } else if (order.status === 'manual_review' && order.purchase_type === collectibleOrderType) {
+    buttons.push([{ text: '✅ Подтвердить', callback_data: `review:approve:${order.id}` }]);
+  }
+  buttons.push([{ text: '⬅️ К заказам', callback_data: 'admin:orders:0' }]);
+
+  await bot.sendMessage(
+    chatId,
+    `${title}\n${divider}\n🧾 <b>Заказ</b>\n\n` +
+      `ID: <code>${escapeHtml(order.id)}</code>\n` +
+      `Статус: <b>${escapeHtml(formatAdminStatus(order.status))}</b>\n` +
+      `${purchase}\n` +
+      `Сумма: <b>${escapeHtml(order.amount_rub)} ₽</b>\n` +
+      `Hinge ID: <code>${escapeHtml(order.profile_id)}</code>\n` +
+      `Telegram ID: <code>${escapeHtml(order.telegram_id)}</code>\n` +
+      `Создан: <code>${escapeHtml(order.created_at)}</code>`,
+    { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } },
+  );
+}
+
+async function processAdminInput(chatId, telegramId, text) {
+  const state = adminInputStates.get(telegramId);
+  if (!state || !isAdmin(telegramId)) return false;
+
+  if (state.type === 'username_price') {
+    const price = parsePositiveInteger(text);
+    if (!price) {
+      await bot.sendMessage(chatId, 'Введите положительное целое число рублей.');
+      return true;
+    }
+    const prices = await getCollectiblePrices();
+    prices[state.key] = price;
+    await saveBotSetting('collectible_prices', prices);
+    adminInputStates.delete(telegramId);
+    await showAdminUsernamePrices(chatId, telegramId);
+    return true;
+  }
+
+  if (state.type === 'star_package') {
+    const match = text.trim().match(/^(\d+)\s+(\d+)$/);
+    const stars = match ? parsePositiveInteger(match[1]) : null;
+    const price = match ? parsePositiveInteger(match[2]) : null;
+    if (!stars || !price) {
+      await bot.sendMessage(chatId, 'Введите два положительных целых числа: «количество звёзд цена».');
+      return true;
+    }
+    const currentPackages = await getStarPackages();
+    const packageData = { stars, price };
+    if (state.index === null) currentPackages.push(packageData);
+    else if (currentPackages[state.index]) currentPackages[state.index] = packageData;
+    else {
+      await bot.sendMessage(chatId, 'Пакет не найден.');
+      return true;
+    }
+    await saveBotSetting('star_packages', currentPackages);
+    adminInputStates.delete(telegramId);
+    await showAdminStarPackages(chatId, telegramId);
+    return true;
+  }
+
+  if (state.type === 'collectible_grant') {
+    const profileId = text.trim();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(profileId)) {
+      await bot.sendMessage(chatId, 'Введите UUID профиля Hinge.');
+      return true;
+    }
+    const { data, error } = await supabase
+      .from('collectible_usernames')
+      .update({ owner_id: profileId })
+      .eq('username', state.username)
+      .select('username')
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) {
+      await bot.sendMessage(chatId, 'Запись не найдена.');
+      return true;
+    }
+    adminInputStates.delete(telegramId);
+    await showAdminCollectibleDetail(chatId, telegramId, state.username);
+    return true;
+  }
+
+  if (state.type === 'collectible_price') {
+    const price = parsePositiveInteger(text);
+    if (!price) {
+      await bot.sendMessage(chatId, 'Введите положительное целое число рублей.');
+      return true;
+    }
+    const { error } = await supabase
+      .from('collectible_usernames')
+      .update({ price })
+      .eq('username', state.username);
+    if (error) throw error;
+    adminInputStates.delete(telegramId);
+    await showAdminCollectibleDetail(chatId, telegramId, state.username);
+    return true;
+  }
+
+  if (state.type === 'collectible_date') {
+    const timestamp = Date.parse(text.trim());
+    if (!Number.isFinite(timestamp)) {
+      await bot.sendMessage(chatId, 'Введите дату в формате ISO, например 2026-12-23T07:00:00Z.');
+      return true;
+    }
+    const { error } = await supabase
+      .from('collectible_usernames')
+      .update({ purchased_at: new Date(timestamp).toISOString() })
+      .eq('username', state.username);
+    if (error) throw error;
+    adminInputStates.delete(telegramId);
+    await showAdminCollectibleDetail(chatId, telegramId, state.username);
+    return true;
+  }
+
+  return false;
+}
+
+async function handleAdminCallback(query) {
+  const chatId = query.message.chat.id;
+  const telegramId = String(query.from.id);
+  if (!await requireAdmin(chatId, telegramId)) return;
+
+  const data = query.data;
+  if (data === 'admin' || data === 'admin:menu') {
+    adminInputStates.delete(telegramId);
+    await showAdminMenu(chatId, telegramId);
+  } else if (data === 'admin:username_prices') {
+    await showAdminUsernamePrices(chatId, telegramId);
+  } else if (data === 'admin:star_packages') {
+    await showAdminStarPackages(chatId, telegramId);
+  } else if (data?.startsWith('admin:username_price:')) {
+    const key = data.slice('admin:username_price:'.length);
+    if (!['four', 'five', 'long'].includes(key)) return;
+    adminInputStates.set(telegramId, { type: 'username_price', key });
+    await bot.sendMessage(chatId, 'Введите новую цену в рублях.');
+  } else if (data === 'admin:pkg_add') {
+    adminInputStates.set(telegramId, { type: 'star_package', index: null });
+    await bot.sendMessage(chatId, 'Введите «количество звёзд цена», например: 2500 250');
+  } else if (data?.startsWith('admin:pkg_edit:')) {
+    const index = Number(data.slice('admin:pkg_edit:'.length));
+    if (!Number.isInteger(index) || index < 0) return;
+    adminInputStates.set(telegramId, { type: 'star_package', index });
+    await bot.sendMessage(chatId, 'Введите новые «количество звёзд цена».');
+  } else if (data?.startsWith('admin:pkg_delete:')) {
+    const index = Number(data.slice('admin:pkg_delete:'.length));
+    const currentPackages = await getStarPackages();
+    if (!Number.isInteger(index) || !currentPackages[index]) return;
+    currentPackages.splice(index, 1);
+    await saveBotSetting('star_packages', currentPackages);
+    await showAdminStarPackages(chatId, telegramId);
+  } else if (data?.startsWith('admin:collectibles:')) {
+    const page = Number(data.slice('admin:collectibles:'.length));
+    await showAdminCollectibles(chatId, telegramId, page);
+  } else if (data?.startsWith('admin:collectible:')) {
+    const username = data.slice('admin:collectible:'.length);
+    await showAdminCollectibleDetail(chatId, telegramId, username);
+  } else if (data?.startsWith('admin:collectible_grant:')) {
+    const username = data.slice('admin:collectible_grant:'.length);
+    adminInputStates.set(telegramId, { type: 'collectible_grant', username });
+    await bot.sendMessage(chatId, 'Введите UUID профиля Hinge, которому выдать юзернейм.');
+  } else if (data?.startsWith('admin:collectible_take:')) {
+    const username = data.slice('admin:collectible_take:'.length);
+    const { error } = await supabase
+      .from('collectible_usernames')
+      .update({ owner_id: null })
+      .eq('username', username);
+    if (error) throw error;
+    await showAdminCollectibleDetail(chatId, telegramId, username);
+  } else if (data?.startsWith('admin:collectible_delete:')) {
+    const username = data.slice('admin:collectible_delete:'.length);
+    const { error } = await supabase
+      .from('collectible_usernames')
+      .delete()
+      .eq('username', username);
+    if (error) throw error;
+    await showAdminCollectibles(chatId, telegramId, 0);
+  } else if (data?.startsWith('admin:collectible_price:')) {
+    const username = data.slice('admin:collectible_price:'.length);
+    adminInputStates.set(telegramId, { type: 'collectible_price', username });
+    await bot.sendMessage(chatId, 'Введите новую цену в рублях.');
+  } else if (data?.startsWith('admin:collectible_date:')) {
+    const username = data.slice('admin:collectible_date:'.length);
+    adminInputStates.set(telegramId, { type: 'collectible_date', username });
+    await bot.sendMessage(chatId, 'Введите дату в формате ISO.');
+  } else if (data?.startsWith('admin:orders:')) {
+    const page = Number(data.slice('admin:orders:'.length));
+    await showAdminOrders(chatId, telegramId, page);
+  } else if (data?.startsWith('admin:order:')) {
+    const orderId = data.slice('admin:order:'.length);
+    await showAdminOrderDetail(chatId, telegramId, orderId);
+  }
+}
+
 bot.onText(/\/start(?:@\w+)?/, async (msg) => {
   try {
     const telegramId = getTelegramId(msg);
@@ -1286,6 +1771,15 @@ bot.onText(/\/history(?:@\w+)?/, async (msg) => {
   }
 });
 
+bot.onText(/\/admin(?:@\w+)?(?:\s|$)/, async (msg) => {
+  try {
+    await showAdminMenu(msg.chat.id, getTelegramId(msg));
+  } catch (error) {
+    console.error('Failed to show admin menu:', error);
+    await bot.sendMessage(msg.chat.id, 'Не удалось открыть админ-панель.');
+  }
+});
+
 bot.onText(/\/unlink(?:@\w+)?(?:\s|$)/, async (msg) => {
   try {
     await unlinkAccount(msg.chat.id, getTelegramId(msg));
@@ -1304,6 +1798,7 @@ bot.onText(/\/help(?:@\w+)?(?:\s|$)/, async (msg) => {
       '/balance — посмотреть баланс\n' +
       '/history — последние операции\n' +
       '/unlink — отвязать аккаунт Hinge\n' +
+      '/admin — админ-панель\n' +
       '/promo КОД — активировать промокод\n' +
       '/help — эта справка\n' +
       `${divider}\nВыберите раздел:`,
@@ -1334,11 +1829,20 @@ bot.on('message', async (msg) => {
     awaitingAmount.delete(telegramId);
     awaitingCollectibleUsername.delete(telegramId);
     awaitingAccount.delete(telegramId);
+    adminInputStates.delete(telegramId);
     try {
       await showMenu(msg.chat.id);
     } catch (error) {
       console.error('Failed to show menu:', error);
     }
+    return;
+  }
+
+  try {
+    if (await processAdminInput(msg.chat.id, telegramId, msg.text.trim())) return;
+  } catch (error) {
+    console.error('Failed to process admin input:', error);
+    await bot.sendMessage(msg.chat.id, 'Не удалось сохранить изменение. Попробуйте ещё раз.');
     return;
   }
 
@@ -1402,6 +1906,10 @@ bot.on('callback_query', async (query) => {
     await callbackAnswer;
 
     if (!chatId) return;
+    if (query.data === 'admin' || query.data?.startsWith('admin:')) {
+      await handleAdminCallback(query);
+      return;
+    }
     if (query.data !== 'collectible_buy') {
       awaitingCollectibleUsername.delete(telegramId);
     }
@@ -1409,6 +1917,7 @@ bot.on('callback_query', async (query) => {
       awaitingAccount.delete(telegramId);
       awaitingAmount.delete(telegramId);
       awaitingCollectibleUsername.delete(telegramId);
+      adminInputStates.delete(telegramId);
       await showMenu(chatId);
     } else if (query.data === 'balance') {
       await showBalance(chatId, telegramId);
