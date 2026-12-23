@@ -70,6 +70,21 @@ create unique index if not exists bot_orders_one_active_per_telegram
 revoke all on table public.bot_orders from public, anon, authenticated;
 grant all on table public.bot_orders to service_role;
 
+create table if not exists public.bot_settings (
+  key text primary key,
+  value jsonb not null,
+  updated_at timestamptz not null default now()
+);
+
+insert into public.bot_settings (key, value)
+values
+  ('star_packages', '[{"stars":100,"price":10},{"stars":500,"price":50},{"stars":1000,"price":100},{"stars":5000,"price":500}]'::jsonb),
+  ('collectible_prices', '{"four":50,"five":30,"long":39}'::jsonb)
+on conflict (key) do nothing;
+
+revoke all on table public.bot_settings from public, anon, authenticated;
+grant all on table public.bot_settings to service_role;
+
 create table if not exists public.promo_codes (
   code text primary key check (code = upper(code)),
   stars integer not null check (stars > 0),
