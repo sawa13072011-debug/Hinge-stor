@@ -514,7 +514,35 @@ async function findCollectibleUsername(username) {
   return data;
 }
 
-async function assignCollectibleUsername(username, profileId) {
+function isMissingCollectiblePriceColumn(error) {
+  const details = [error?.message, error?.details, error?.hint]
+    .filter(Boolean)
+    .join('\n');
+
+  return /\bprice\b/i.test(details) && (
+    error?.code === 'PGRST204' ||
+    (error?.code === '42703' && /\bprice\b/i.test(details)) ||
+    /could not find the ['"]?price['"]? column|column ['"]?price['"]? .* does not exist/i.test(details)
+  );
+}
+
+async function insertCollectibleUsername(username, profileId, price) {
+  const withPrice = await supabase
+    .from('collectible_usernames')
+    .insert({ username, owner_id: profileId, price })
+    .select('username, owner_id')
+    .single();
+
+  if (!isMissingCollectiblePriceColumn(withPrice.error)) return withPrice;
+
+  return supabase
+    .from('collectible_usernames')
+    .insert({ username, owner_id: profileId })
+    .select('username, owner_id')
+    .single();
+}
+
+async function assignCollectibleUsername(username, profileId, price) {
   const existing = await findCollectibleUsername(username);
   if (existing?.owner_id && existing.owner_id !== profileId) return false;
   if (existing?.owner_id === profileId) return true;
@@ -538,11 +566,7 @@ async function assignCollectibleUsername(username, profileId) {
     return latest?.owner_id === profileId;
   }
 
-  const { data, error } = await supabase
-    .from('collectible_usernames')
-    .insert({ username, owner_id: profileId })
-    .select('username, owner_id')
-    .single();
+  const { data, error } = await insertCollectibleUsername(username, profileId, price);
 
   if (error?.code === '23505') {
     const latest = await findCollectibleUsername(username);
@@ -1051,6 +1075,7 @@ async function reviewOrder(query, action, orderId) {
         claimed = await assignCollectibleUsername(
           processingOrder.collectible_username,
           processingOrder.profile_id,
+          processingOrder.amount_rub,
         );
       } catch (error) {
         await updateOrder(orderId, { status: 'manual_review' }, 'processing');
