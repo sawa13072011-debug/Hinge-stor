@@ -73,6 +73,7 @@ const telegramConfiguration = bot.setMyCommands(botCommands)
 
 const awaitingAccount = new Set();
 const awaitingAmount = new Set();
+const awaitingCollectibleUsername = new Set();
 const reviewingOrders = new Set();
 const redeemingPromos = new Set();
 const processedCallbackIds = new Set();
@@ -83,12 +84,15 @@ const activeOrderStatuses = [
   'balance_updated',
   'manual_review',
 ];
+const collectibleOrderType = 'collectible_username';
+const hingeUrl = 'https://hinge.co';
 const divider = '<code>━━━━━━━━━━━━━━━━</code>';
 
 const menuKeyboard = {
   inline_keyboard: [
     [{ text: '⭐ Баланс', callback_data: 'balance' }, { text: '💎 Купить звёзды', callback_data: 'buy' }],
     [{ text: '📜 История', callback_data: 'history' }, { text: '👤 Профиль', callback_data: 'profile' }],
+    [{ text: '🏷️ Купить юзернейм', callback_data: 'collectible_buy' }, { text: '🌐 Открыть Hinge · SOON', url: hingeUrl }],
   ],
 };
 
@@ -459,12 +463,177 @@ async function promptCustomAmount(chatId, telegramId) {
   }
 
   awaitingAmount.add(telegramId);
+  awaitingCollectibleUsername.delete(telegramId);
   await bot.sendMessage(
     chatId,
     `${title}\n${divider}\n✏️ Отправьте целое количество звёзд.\n` +
       'Цена — 10 ₽ за 100 звёзд, сумма округляется вверх до целого рубля.',
     { parse_mode: 'HTML', reply_markup: menuButton },
   );
+}
+
+async function promptCollectibleUsername(chatId, telegramId) {
+  const user = await getLinkedUser(telegramId);
+  if (!user) {
+    awaitingAccount.add(telegramId);
+    await bot.sendMessage(chatId, 'Сначала привяжите аккаунт Hinge через /start.');
+    return;
+  }
+
+  awaitingAmount.delete(telegramId);
+  awaitingAccount.delete(telegramId);
+  awaitingCollectibleUsername.add(telegramId);
+  await bot.sendMessage(
+    chatId,
+    `${title}\n${divider}\n🏷️ <b>Коллекционный юзернейм</b>\n` +
+      'Отправьте желаемый юзернейм (минимум 4 символа). Цена зависит от длины: ' +
+      '4 символа — 50 ₽, 5 символов — 30 ₽, больше 5 — 39 ₽.',
+    { parse_mode: 'HTML', reply_markup: menuButton },
+  );
+}
+
+function getCollectibleUsernamePrice(username) {
+  const length = Array.from(username).length;
+  if (length === 4) return 50;
+  if (length === 5) return 30;
+  return 39;
+}
+
+function escapeLikePattern(value) {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
+async function findCollectibleUsername(username) {
+  const { data, error } = await supabase
+    .from('collectible_usernames')
+    .select('username, owner_id')
+    .ilike('username', escapeLikePattern(username))
+    .maybeSingle();
+
+  if (error) throw error;
+  return data;
+}
+
+async function assignCollectibleUsername(username, profileId) {
+  const existing = await findCollectibleUsername(username);
+  if (existing?.owner_id && existing.owner_id !== profileId) return false;
+  if (existing?.owner_id === profileId) return true;
+
+  if (existing) {
+    let update = supabase
+      .from('collectible_usernames')
+      .update({ owner_id: profileId })
+      .eq('username', existing.username);
+    update = existing.owner_id === null
+      ? update.is('owner_id', null)
+      : update.eq('owner_id', profileId);
+
+    const { data, error } = await update
+      .select('username, owner_id')
+      .maybeSingle();
+    if (error) throw error;
+    if (data?.owner_id === profileId) return true;
+
+    const latest = await findCollectibleUsername(username);
+    return latest?.owner_id === profileId;
+  }
+
+  const { data, error } = await supabase
+    .from('collectible_usernames')
+    .insert({ username, owner_id: profileId })
+    .select('username, owner_id')
+    .single();
+
+  if (error?.code === '23505') {
+    const latest = await findCollectibleUsername(username);
+    return latest?.owner_id === profileId;
+  }
+  if (error) throw error;
+  return data?.owner_id === profileId;
+}
+
+async function createCollectibleOrder(chatId, telegramId, submittedUsername) {
+  const desiredUsername = submittedUsername.trim().replace(/^@/, '');
+  if (Array.from(desiredUsername).length < 4) {
+    await bot.sendMessage(chatId, 'Минимум 4 символа');
+    return;
+  }
+  if (!desiredUsername || /\s/.test(desiredUsername)) {
+    await bot.sendMessage(chatId, 'Отправьте юзернейм без пробелов.');
+    return;
+  }
+  awaitingCollectibleUsername.delete(String(telegramId));
+
+  const user = await getLinkedUser(telegramId);
+  if (!user) {
+    awaitingAccount.add(telegramId);
+    await bot.sendMessage(chatId, 'Сначала привяжите аккаунт Hinge через /start.');
+    return;
+  }
+
+  const existingUsername = await findCollectibleUsername(desiredUsername);
+  if (existingUsername?.owner_id) {
+    await bot.sendMessage(chatId, `❌ Юзернейм @${escapeHtml(desiredUsername)} занят.`);
+    return;
+  }
+
+  const activeOrder = await getActiveOrder(telegramId);
+  if (activeOrder) {
+    if (
+      activeOrder.purchase_type === collectibleOrderType &&
+      String(activeOrder.collectible_username).toLowerCase() === desiredUsername.toLowerCase() &&
+      activeOrder.status === 'pending_payment'
+    ) {
+      await showOrder(chatId, activeOrder);
+      return activeOrder.id;
+    }
+
+    await bot.sendMessage(
+      chatId,
+      '⏳ У вас уже есть активный заказ. Завершите его перед созданием нового.',
+      { reply_markup: menuButton },
+    );
+    return;
+  }
+
+  const orderData = {
+    profile_id: user.id,
+    telegram_id: getTelegramIdNumber(telegramId),
+    username: user.username,
+    purchase_type: collectibleOrderType,
+    collectible_username: desiredUsername,
+    package_stars: null,
+    amount_rub: getCollectibleUsernamePrice(desiredUsername),
+    status: 'pending_payment',
+    created_at: new Date().toISOString(),
+  };
+  const { data: order, error } = await supabase
+    .from('bot_orders')
+    .insert(orderData)
+    .select('*')
+    .single();
+
+  if (error?.code === '23505') {
+    const conflictingUsername = await findCollectibleUsername(desiredUsername);
+    if (conflictingUsername?.owner_id) {
+      await bot.sendMessage(chatId, `❌ Юзернейм @${escapeHtml(desiredUsername)} занят.`);
+      return;
+    }
+    const latestOrder = await getActiveOrder(telegramId);
+    if (latestOrder) {
+      await bot.sendMessage(
+        chatId,
+        '⏳ У вас уже есть активный заказ. Завершите его перед созданием нового.',
+        { reply_markup: menuButton },
+      );
+      return;
+    }
+    throw error;
+  }
+  if (error) throw error;
+
+  await showOrder(chatId, order);
+  return order.id;
 }
 
 async function createOrder(chatId, telegramId, packageIndex, customStars = null) {
@@ -516,8 +685,9 @@ async function createOrder(chatId, telegramId, packageIndex, customStars = null)
 async function showOrder(chatId, order) {
   if (order.status !== 'pending_payment') {
     const description =
-      `Заказ ${order.id} — ${Number(order.package_stars).toLocaleString('ru-RU')} ⭐ за ` +
-      `${Number(order.amount_rub).toLocaleString('ru-RU')} ₽`;
+      order.purchase_type === collectibleOrderType
+        ? `Юзернейм @${escapeHtml(order.collectible_username)} — ${Number(order.amount_rub).toLocaleString('ru-RU')} ₽`
+        : `Заказ ${order.id} — ${Number(order.package_stars).toLocaleString('ru-RU')} ⭐ за ${Number(order.amount_rub).toLocaleString('ru-RU')} ₽`;
     const message = order.status === 'awaiting_review'
       ? `⏳ ${description} уже передан администратору на проверку. Новая заявка не создана.`
       : `⏳ ${description} уже обрабатывается. Новая заявка не создана.`;
@@ -525,10 +695,14 @@ async function showOrder(chatId, order) {
     return;
   }
 
+  const packageDetails = order.purchase_type === collectibleOrderType
+    ? `🏷️ Юзернейм: <b>@${escapeHtml(order.collectible_username)}</b>\n`
+    : `💎 Пакет: <b>${Number(order.package_stars).toLocaleString('ru-RU')} звёзд</b>\n`;
+
   await bot.sendMessage(
     chatId,
     `${title}\n${divider}\n` +
-      `💎 Пакет: <b>${Number(order.package_stars).toLocaleString('ru-RU')} звёзд</b>\n` +
+      packageDetails +
       `💰 К оплате: <b>${Number(order.amount_rub).toLocaleString('ru-RU')} ₽</b>\n` +
       `${divider}\n` +
       `Переведите сумму на карту:\n` +
@@ -551,6 +725,9 @@ async function notifyAdmin(order) {
   const username = order.username
     ? `@${escapeHtml(order.username)}`
     : 'не указан';
+  const purchaseDetails = order.purchase_type === collectibleOrderType
+    ? `🏷️ Коллекционный юзернейм: <b>@${escapeHtml(order.collectible_username)}</b>\n`
+    : `💎 Пакет: <b>${order.package_stars} звёзд</b>\n`;
 
   await bot.sendMessage(
     adminId,
@@ -558,7 +735,7 @@ async function notifyAdmin(order) {
       `🧾 Запрос на проверку оплаты\n` +
       `👤 Hinge: ${username} (ID: <code>${escapeHtml(order.profile_id)}</code>)\n` +
       `Telegram ID: <code>${escapeHtml(order.telegram_id)}</code>\n` +
-      `💎 Пакет: <b>${order.package_stars} звёзд</b>\n` +
+      purchaseDetails +
       `💰 Сумма: <b>${order.amount_rub} ₽</b>\n` +
       `Заказ: <code>${escapeHtml(order.id)}</code>`,
     {
@@ -847,10 +1024,83 @@ async function reviewOrder(query, action, orderId) {
 
       await bot.sendMessage(
         rejectedOrder.telegram_id,
-        '❌ Оплату не удалось подтвердить. Звёзды не начислены. Если это ошибка, свяжитесь с поддержкой.',
+        rejectedOrder.purchase_type === collectibleOrderType
+          ? '❌ Покупку коллекционного юзернейма отклонили. Если это ошибка, свяжитесь с поддержкой.'
+          : '❌ Оплату не удалось подтвердить. Звёзды не начислены. Если это ошибка, свяжитесь с поддержкой.',
         { reply_markup: menuButton },
       );
-      await bot.sendMessage(query.message.chat.id, '❌ Заказ отклонён. Звёзды не начислены.');
+      await bot.sendMessage(
+        query.message.chat.id,
+        rejectedOrder.purchase_type === collectibleOrderType
+          ? `❌ Заказ на @${escapeHtml(rejectedOrder.collectible_username)} отклонён.`
+          : '❌ Заказ отклонён. Звёзды не начислены.',
+      );
+    } else if (order.purchase_type === collectibleOrderType) {
+      const processingOrder = await updateOrder(
+        orderId,
+        { status: 'processing' },
+        'awaiting_review',
+      );
+      if (!processingOrder) {
+        await bot.sendMessage(query.message.chat.id, 'Заказ уже обрабатывается или обработан.');
+        return;
+      }
+
+      let claimed;
+      try {
+        claimed = await assignCollectibleUsername(
+          processingOrder.collectible_username,
+          processingOrder.profile_id,
+        );
+      } catch (error) {
+        await updateOrder(orderId, { status: 'manual_review' }, 'processing');
+        throw error;
+      }
+
+      if (!claimed) {
+        const rejectedOrder = await updateOrder(
+          orderId,
+          {
+            status: 'rejected',
+            reviewed_by: String(query.from.id),
+            reviewed_at: new Date().toISOString(),
+          },
+          'processing',
+        );
+        if (rejectedOrder) {
+          await bot.sendMessage(
+            rejectedOrder.telegram_id,
+            `❌ Юзернейм @${escapeHtml(rejectedOrder.collectible_username)} занят. Оплата не подтверждена; свяжитесь с поддержкой.`,
+            { reply_markup: menuButton },
+          );
+          await bot.sendMessage(query.message.chat.id, '❌ Юзернейм уже занят, заказ отклонён.');
+          await editReplyMarkupIfChanged(query.message, { inline_keyboard: [] });
+        }
+        return;
+      }
+
+      const approvedOrder = await updateOrder(
+        orderId,
+        {
+          status: 'approved',
+          reviewed_by: String(query.from.id),
+          reviewed_at: new Date().toISOString(),
+        },
+        'processing',
+      );
+      if (!approvedOrder) {
+        throw new Error(`Could not persist approved status for collectible order ${orderId}`);
+      }
+
+      await bot.sendMessage(
+        approvedOrder.telegram_id,
+        `✅ Коллекционный юзернейм @${escapeHtml(approvedOrder.collectible_username)} закреплён за вашим аккаунтом!`,
+        { reply_markup: menuButton },
+      );
+      await bot.sendMessage(
+        query.message.chat.id,
+        `✅ Юзернейм @${escapeHtml(approvedOrder.collectible_username)} закреплён за покупателем.`,
+      );
     } else {
       let currentOrder = order;
 
@@ -926,10 +1176,11 @@ async function reviewOrder(query, action, orderId) {
 bot.onText(/\/start(?:@\w+)?/, async (msg) => {
   try {
     const telegramId = getTelegramId(msg);
+    awaitingAmount.delete(telegramId);
+    awaitingCollectibleUsername.delete(telegramId);
     const profileId = await getLinkedProfileId(telegramId);
     if (profileId) {
       awaitingAccount.delete(telegramId);
-      awaitingAmount.delete(telegramId);
       await showMenu(msg.chat.id);
       return;
     }
@@ -1016,11 +1267,22 @@ bot.on('message', async (msg) => {
   const telegramId = getTelegramId(msg);
   if (msg.text.trim() === 'Меню') {
     awaitingAmount.delete(telegramId);
+    awaitingCollectibleUsername.delete(telegramId);
     awaitingAccount.delete(telegramId);
     try {
       await showMenu(msg.chat.id);
     } catch (error) {
       console.error('Failed to show menu:', error);
+    }
+    return;
+  }
+
+  if (awaitingCollectibleUsername.has(telegramId)) {
+    try {
+      await createCollectibleOrder(msg.chat.id, telegramId, msg.text);
+    } catch (error) {
+      console.error('Failed to create collectible username order:', error);
+      await bot.sendMessage(msg.chat.id, 'Не удалось создать заказ. Попробуйте ещё раз.');
     }
     return;
   }
@@ -1054,17 +1316,20 @@ bot.on('message', async (msg) => {
 });
 
 bot.on('callback_query', async (query) => {
+  const callbackAnswer = bot.answerCallbackQuery(query.id)
+    .catch((error) => {
+      console.error('Failed to answer callback query:', error);
+    });
   const callbackId = String(query.id);
-  if (processedCallbackIds.has(callbackId)) return;
+  if (processedCallbackIds.has(callbackId)) {
+    await callbackAnswer;
+    return;
+  }
   processedCallbackIds.add(callbackId);
   if (processedCallbackIds.size > 10000) {
     processedCallbackIds.delete(processedCallbackIds.values().next().value);
   }
 
-  const callbackAnswer = bot.answerCallbackQuery(query.id)
-    .catch((error) => {
-      console.error('Failed to answer callback query:', error);
-    });
   const chatId = query.message?.chat.id;
   const telegramId = String(query.from.id);
 
@@ -1072,7 +1337,13 @@ bot.on('callback_query', async (query) => {
     await callbackAnswer;
 
     if (!chatId) return;
+    if (query.data !== 'collectible_buy') {
+      awaitingCollectibleUsername.delete(telegramId);
+    }
     if (query.data === 'menu') {
+      awaitingAccount.delete(telegramId);
+      awaitingAmount.delete(telegramId);
+      awaitingCollectibleUsername.delete(telegramId);
       await showMenu(chatId);
     } else if (query.data === 'balance') {
       await showBalance(chatId, telegramId);
@@ -1084,6 +1355,8 @@ bot.on('callback_query', async (query) => {
       await showProfile(chatId, telegramId);
     } else if (query.data === 'custom_buy') {
       await promptCustomAmount(chatId, telegramId);
+    } else if (query.data === 'collectible_buy') {
+      await promptCollectibleUsername(chatId, telegramId);
     } else if (query.data?.startsWith('pkg:')) {
       await createOrder(chatId, telegramId, Number(query.data.slice(4)));
     } else if (query.data?.startsWith('paid:')) {

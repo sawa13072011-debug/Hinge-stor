@@ -12,7 +12,10 @@ create table if not exists public.bot_orders (
   profile_id uuid not null references public.profiles(id) on delete cascade,
   telegram_id bigint not null,
   username text,
-  package_stars integer not null check (package_stars > 0),
+  purchase_type text not null default 'stars'
+    check (purchase_type in ('stars', 'collectible_username')),
+  collectible_username text,
+  package_stars integer check (package_stars > 0),
   amount_rub integer not null check (amount_rub > 0),
   status text not null check (
     status in (
@@ -29,6 +32,30 @@ create table if not exists public.bot_orders (
   reviewed_by text,
   reviewed_at timestamptz
 );
+
+alter table public.bot_orders
+  add column if not exists purchase_type text not null default 'stars';
+
+alter table public.bot_orders
+  add column if not exists collectible_username text;
+
+alter table public.bot_orders
+  alter column package_stars drop not null;
+
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_constraint
+    where conname = 'bot_orders_purchase_type_check'
+      and conrelid = 'public.bot_orders'::regclass
+  ) then
+    alter table public.bot_orders
+      add constraint bot_orders_purchase_type_check
+      check (purchase_type in ('stars', 'collectible_username'));
+  end if;
+end
+$$;
 
 create unique index if not exists bot_orders_one_active_per_telegram
   on public.bot_orders (telegram_id)
