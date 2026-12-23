@@ -529,7 +529,12 @@ function isMissingCollectiblePriceColumn(error) {
 async function insertCollectibleUsername(username, profileId, price) {
   const withPrice = await supabase
     .from('collectible_usernames')
-    .insert({ username, owner_id: profileId, price })
+    .insert({
+      username,
+      owner_id: profileId,
+      price,
+      purchased_at: new Date().toISOString(),
+    })
     .select('username, owner_id')
     .single();
 
@@ -537,7 +542,11 @@ async function insertCollectibleUsername(username, profileId, price) {
 
   return supabase
     .from('collectible_usernames')
-    .insert({ username, owner_id: profileId })
+    .insert({
+      username,
+      owner_id: profileId,
+      purchased_at: new Date().toISOString(),
+    })
     .select('username, owner_id')
     .single();
 }
