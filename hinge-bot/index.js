@@ -595,18 +595,11 @@ async function createCollectibleOrder(chatId, telegramId, submittedUsername) {
     return;
   }
 
-  const existingUsername = await findCollectibleUsername(desiredUsername);
-  if (existingUsername?.owner_id) {
-    await bot.sendMessage(chatId, `❌ Юзернейм @${escapeHtml(desiredUsername)} занят.`);
-    return;
-  }
-
   const activeOrder = await getActiveOrder(telegramId);
   if (activeOrder) {
     if (
       activeOrder.purchase_type === collectibleOrderType &&
-      String(activeOrder.collectible_username).toLowerCase() === desiredUsername.toLowerCase() &&
-      activeOrder.status === 'pending_payment'
+      String(activeOrder.collectible_username).toLowerCase() === desiredUsername.toLowerCase()
     ) {
       await showOrder(chatId, activeOrder);
       return activeOrder.id;
@@ -617,6 +610,12 @@ async function createCollectibleOrder(chatId, telegramId, submittedUsername) {
       '⏳ У вас уже есть активный заказ. Завершите его перед созданием нового.',
       { reply_markup: menuButton },
     );
+    return;
+  }
+
+  const existingUsername = await findCollectibleUsername(desiredUsername);
+  if (existingUsername?.owner_id) {
+    await bot.sendMessage(chatId, `❌ Юзернейм @${escapeHtml(desiredUsername)} занят.`);
     return;
   }
 
@@ -712,9 +711,11 @@ async function showOrder(chatId, order) {
       order.purchase_type === collectibleOrderType
         ? `Юзернейм @${escapeHtml(order.collectible_username)} — ${Number(order.amount_rub).toLocaleString('ru-RU')} ₽`
         : `Заказ ${order.id} — ${Number(order.package_stars).toLocaleString('ru-RU')} ⭐ за ${Number(order.amount_rub).toLocaleString('ru-RU')} ₽`;
-    const message = order.status === 'awaiting_review'
-      ? `⏳ ${description} уже передан администратору на проверку. Новая заявка не создана.`
-      : `⏳ ${description} уже обрабатывается. Новая заявка не создана.`;
+    const message = order.status === 'manual_review'
+      ? `⚠️ ${description} требует ручной проверки администратором. Новый заказ пока нельзя создать.`
+      : order.status === 'awaiting_review'
+        ? `⏳ ${description} уже передан администратору на проверку. Новая заявка не создана.`
+        : `⏳ ${description} уже обрабатывается. Новая заявка не создана.`;
     await bot.sendMessage(chatId, message, { reply_markup: menuButton });
     return;
   }
@@ -1060,10 +1061,18 @@ async function reviewOrder(query, action, orderId) {
           : '❌ Заказ отклонён. Звёзды не начислены.',
       );
     } else if (order.purchase_type === collectibleOrderType) {
+      const expectedStatus = order.status === 'manual_review'
+        ? 'manual_review'
+        : 'awaiting_review';
+      if (!['awaiting_review', 'manual_review'].includes(order.status)) {
+        await bot.sendMessage(query.message.chat.id, 'Заказ уже обрабатывается или обработан.');
+        return;
+      }
+
       const processingOrder = await updateOrder(
         orderId,
         { status: 'processing' },
-        'awaiting_review',
+        expectedStatus,
       );
       if (!processingOrder) {
         await bot.sendMessage(query.message.chat.id, 'Заказ уже обрабатывается или обработан.');
