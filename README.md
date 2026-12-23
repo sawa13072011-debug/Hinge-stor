@@ -30,7 +30,8 @@ npm start
 ## Команды Telegram
 
 При запуске бот регистрирует системное меню команд Telegram: `/buy`,
-`/balance`, `/history`, `/promo КОД` и `/help` (также `/start`).
+`/balance`, `/history`, `/unlink`, `/promo КОД` и `/help` (также `/start`).
+Для привязки отправьте `@username`; `/unlink` отвязывает аккаунт Hinge.
 
 ## Переменные окружения
 

@@ -64,6 +64,7 @@ const botCommands = [
   { command: 'buy', description: 'Купить звёзды' },
   { command: 'balance', description: 'Показать баланс' },
   { command: 'history', description: 'История операций' },
+  { command: 'unlink', description: 'Отвязать аккаунт Hinge' },
   { command: 'promo', description: 'Активировать промокод' },
   { command: 'help', description: 'Помощь по магазину' },
 ];
@@ -105,6 +106,13 @@ const balanceKeyboard = {
 
 const menuButton = {
   inline_keyboard: [[{ text: '🏠 Меню', callback_data: 'menu' }]],
+};
+
+const profileKeyboard = {
+  inline_keyboard: [
+    [{ text: '🔓 Отвязать аккаунт', callback_data: 'unlink' }],
+    [{ text: '🏠 Меню', callback_data: 'menu' }],
+  ],
 };
 
 function escapeHtml(value) {
@@ -275,25 +283,7 @@ async function showMenu(chatId, prompt = '') {
 }
 
 async function findHingeUser(account) {
-  const isExplicitUsername = account.startsWith('@');
-  const value = isExplicitUsername ? account.slice(1) : account;
-
-  if (!value || value.length > 128 || /\s/.test(value)) {
-    return null;
-  }
-
-  if (!isExplicitUsername && (/^\d+$/.test(value) || /^[\da-f-]{36}$/i.test(value))) {
-    const { data, error } = await supabase
-      .from('profiles')
-      .select('id, username, display_name')
-      .eq('id', value)
-      .maybeSingle();
-
-    if (error && error.code !== '22P02') throw error;
-    if (data) return data;
-  }
-
-  const username = value.replace(/^@/, '');
+  const username = account.replace(/^@/, '');
   if (!/^[\w.]{1,32}$/.test(username)) return null;
 
   const { data, error } = await supabase
@@ -313,7 +303,7 @@ async function bindAccount(msg, account) {
   if (!user) {
     await bot.sendMessage(
       msg.chat.id,
-      'Не нашёл аккаунт Hinge. Проверьте ID или @username и попробуйте ещё раз.',
+      'Не нашёл аккаунт Hinge. Проверьте @username и попробуйте ещё раз.',
     );
     return;
   }
@@ -351,11 +341,33 @@ async function bindAccount(msg, account) {
   );
 }
 
+async function unlinkAccount(chatId, telegramId) {
+  const profileId = await getLinkedProfileId(telegramId);
+  if (!profileId) {
+    await bot.sendMessage(chatId, 'Аккаунт Hinge не привязан.');
+    return;
+  }
+
+  const { error } = await supabase
+    .from('bot_links')
+    .delete()
+    .eq('telegram_id', getTelegramIdNumber(telegramId));
+
+  if (error) throw error;
+
+  awaitingAccount.delete(telegramId);
+  await bot.sendMessage(
+    chatId,
+    '✅ Аккаунт Hinge отвязан.',
+    { reply_markup: menuKeyboard },
+  );
+}
+
 async function showBalance(chatId, telegramId) {
   const user = await getLinkedUser(telegramId);
   if (!user) {
     awaitingAccount.add(telegramId);
-    await bot.sendMessage(chatId, 'Сначала отправьте ID или @username аккаунта Hinge.');
+    await bot.sendMessage(chatId, 'Сначала отправьте @username аккаунта Hinge.');
     return;
   }
 
@@ -421,7 +433,7 @@ async function showProfile(chatId, telegramId) {
       `Username: ${user.username ? `@${escapeHtml(user.username)}` : 'Не указан'}\n` +
       `ID: <code>${escapeHtml(user.id)}</code>\n` +
       `⭐ Баланс: <b>${escapeHtml(user.balance)}</b>\n${divider}`,
-    { parse_mode: 'HTML', reply_markup: menuButton },
+      { parse_mode: 'HTML', reply_markup: profileKeyboard },
   );
 }
 
@@ -429,7 +441,7 @@ async function showPackages(chatId, telegramId) {
   const user = await getLinkedUser(telegramId);
   if (!user) {
     awaitingAccount.add(telegramId);
-    await bot.sendMessage(chatId, 'Сначала отправьте ID или @username аккаунта Hinge.');
+    await bot.sendMessage(chatId, 'Сначала отправьте @username аккаунта Hinge.');
     return;
   }
 
@@ -1231,7 +1243,7 @@ bot.onText(/\/start(?:@\w+)?/, async (msg) => {
     awaitingAccount.add(telegramId);
     await showMenu(
       msg.chat.id,
-      'Чтобы привязать аккаунт Hinge, отправьте ваш ID или @username.',
+      'Чтобы привязать аккаунт Hinge, отправьте ваш @username.',
     );
   } catch (error) {
     console.error('Failed to handle /start:', error);
@@ -1274,6 +1286,15 @@ bot.onText(/\/history(?:@\w+)?/, async (msg) => {
   }
 });
 
+bot.onText(/\/unlink(?:@\w+)?(?:\s|$)/, async (msg) => {
+  try {
+    await unlinkAccount(msg.chat.id, getTelegramId(msg));
+  } catch (error) {
+    console.error('Failed to unlink Hinge account:', error);
+    await bot.sendMessage(msg.chat.id, 'Не удалось отвязать аккаунт. Попробуйте позже.');
+  }
+});
+
 bot.onText(/\/help(?:@\w+)?(?:\s|$)/, async (msg) => {
   await bot.sendMessage(
     msg.chat.id,
@@ -1282,6 +1303,7 @@ bot.onText(/\/help(?:@\w+)?(?:\s|$)/, async (msg) => {
       '/buy — купить звёзды\n' +
       '/balance — посмотреть баланс\n' +
       '/history — последние операции\n' +
+      '/unlink — отвязать аккаунт Hinge\n' +
       '/promo КОД — активировать промокод\n' +
       '/help — эта справка\n' +
       `${divider}\nВыберите раздел:`,
@@ -1396,6 +1418,8 @@ bot.on('callback_query', async (query) => {
       await showHistory(chatId, telegramId);
     } else if (query.data === 'profile') {
       await showProfile(chatId, telegramId);
+    } else if (query.data === 'unlink') {
+      await unlinkAccount(chatId, telegramId);
     } else if (query.data === 'custom_buy') {
       await promptCustomAmount(chatId, telegramId);
     } else if (query.data === 'collectible_buy') {
